@@ -1,0 +1,1683 @@
+import AVFoundation
+import Foundation
+
+public enum CatchEditError: LocalizedError, Equatable {
+    case invalidTake(String)
+    case projectNotInitialized(String)
+    case invalidArguments(String)
+    case nonDestructiveViolation(String)
+    case missingRuntimeTool(String)
+    case commandFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidTake(let msg): return msg
+        case .projectNotInitialized(let msg): return msg
+        case .invalidArguments(let msg): return msg
+        case .nonDestructiveViolation(let msg): return msg
+        case .missingRuntimeTool(let msg): return msg
+        case .commandFailed(let msg): return msg
+        }
+    }
+}
+
+public protocol EditCommandExecutor: Sendable {
+    func execute(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String],
+        timeoutSeconds: TimeInterval
+    ) -> RuntimeProbeOutput?
+}
+
+public struct ProcessEditCommandExecutor: EditCommandExecutor {
+    public init() {}
+
+    public func execute(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String],
+        timeoutSeconds: TimeInterval
+    ) -> RuntimeProbeOutput? {
+        let prober = SystemRuntimeCommandProber(timeoutSeconds: timeoutSeconds)
+        return prober.run(
+            executable: executable,
+            arguments: arguments,
+            workingDirectory: workingDirectory,
+            environment: environment
+        )
+    }
+}
+
+/// Manages versioned, non-destructive HyperFrames + `editor.py` sidecar projects for Catch takes.
+public final class CatchEditEngine: @unchecked Sendable {
+    public let runtime: VideoEditingRuntime
+    private let executor: EditCommandExecutor
+    private let lock = NSLock()
+    private var activeReviewServers: [String: (process: Process, port: Int, url: String)] = [:]
+
+    public init(
+        runtime: VideoEditingRuntime = LocalMacVideoEditingRuntime.shared,
+        executor: EditCommandExecutor = ProcessEditCommandExecutor()
+    ) {
+        self.runtime = runtime
+        self.executor = executor
+    }
+
+    deinit {
+        stopAllReviewServers()
+    }
+
+    public func stopAllReviewServers() {
+        lock.lock()
+        let servers = activeReviewServers.values
+        activeReviewServers.removeAll()
+        lock.unlock()
+        for entry in servers where entry.process.isRunning {
+            entry.process.terminate()
+        }
+    }
+
+    // MARK: - Path Conventions
+
+    public static func takeBaseName(for primaryVideoURL: URL) -> String {
+        let stem = primaryVideoURL.deletingPathExtension().lastPathComponent
+        for suffix in ["-screen", "-camera", "-composite"] {
+            if stem.hasSuffix(suffix) {
+                return String(stem.dropLast(suffix.count))
+            }
+        }
+        return stem
+    }
+
+    public static func defaultProjectDirectory(for primaryVideoURL: URL) -> URL {
+        let base = takeBaseName(for: primaryVideoURL)
+        return primaryVideoURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("\(base).catch-edit", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    public static func stateFileURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("catch-edit-state.json")
+    }
+
+    public static func edlFileURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("edl.json")
+    }
+
+    public static func sourceTranscriptURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("transcript.source.json")
+    }
+
+    public static func outputTranscriptURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("transcript.output.json")
+    }
+
+    public static func compositionDirURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("composition", isDirectory: true)
+    }
+
+    public static func rendersDirURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("renders", isDirectory: true)
+    }
+
+    public static func qaDirURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("qa", isDirectory: true)
+    }
+
+    public static func reviewDirURL(in projectDir: URL) -> URL {
+        projectDir.appendingPathComponent("review", isDirectory: true)
+    }
+
+    // MARK: - 1. init_edit_project
+
+    public func initEditProject(
+        takeURL: URL,
+        lane: String = "hyperframes",
+        fps: Double = 30.0,
+        width: Int? = nil,
+        height: Int? = nil,
+        name: String? = nil
+    ) throws -> (state: CatchEditProjectState, created: Bool) {
+        let stdTake = takeURL.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: stdTake.path) else {
+            throw CatchEditError.invalidTake("Take file does not exist: \(stdTake.lastPathComponent)")
+        }
+
+        let projectDir = Self.defaultProjectDirectory(for: stdTake)
+        let stateURL = Self.stateFileURL(in: projectDir)
+        if FileManager.default.fileExists(atPath: stateURL.path),
+           let existing = try? loadState(in: projectDir) {
+            return (existing, false)
+        }
+
+        let fm = FileManager.default
+        for sub in [projectDir, Self.compositionDirURL(in: projectDir), Self.rendersDirURL(in: projectDir), Self.qaDirURL(in: projectDir), Self.reviewDirURL(in: projectDir)] {
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+        }
+
+        let bundle = TakeReviewWindowController.discoverBundle(for: stdTake)
+        let handoff = try? TakeHandoffStore.read(for: stdTake, verifyMediaStamp: false)
+
+        let probed = probePrimaryVideo(at: stdTake)
+        let resolvedWidth = max(2, ((width ?? handoff?.streams?.screen?.width ?? probed.width ?? 1920) / 2) * 2)
+        let resolvedHeight = max(2, ((height ?? handoff?.streams?.screen?.height ?? probed.height ?? 1080) / 2) * 2)
+        let resolvedFPS = max(15.0, min(60.0, fps))
+        let resolvedDuration = max(0.1, handoff?.timing?.duration_seconds ?? probed.duration ?? 10.0)
+        let takeName = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? Self.takeBaseName(for: stdTake)
+
+        let streams = CatchEditStreamPaths(
+            primary: stdTake.path,
+            composite: bundle.compositePreviewURL?.path,
+            screen: bundle.screenVideoURL?.path ?? (bundle.cameraVideoURL == nil ? stdTake.path : nil),
+            camera: bundle.cameraVideoURL?.path,
+            mic: bundle.microphoneStemURL?.path,
+            systemAudio: bundle.systemAudioStemURL?.path
+        )
+
+        let defaultLayout: String
+        if streams.screen != nil && streams.camera != nil {
+            defaultLayout = "screen_with_pip"
+        } else if streams.camera != nil {
+            defaultLayout = "camera_only"
+        } else {
+            defaultLayout = "screen_only"
+        }
+
+        let state = CatchEditProjectState(
+            takeID: handoff?.take_id ?? UUID().uuidString,
+            name: takeName,
+            lane: lane,
+            sourceTakePath: stdTake.path,
+            projectDir: projectDir.path,
+            fps: resolvedFPS,
+            width: resolvedWidth,
+            height: resolvedHeight,
+            sourceDuration: resolvedDuration,
+            streams: streams,
+            framing: CatchFramingConfig(defaultLayout: defaultLayout)
+        )
+
+        // Initialize durable `editor.py` project.json when Python + toolkit are available
+        initializeEditorPyProject(projectDir: projectDir, name: takeName, streams: streams)
+
+        let initialEDL = CatchEDLFile(fps: resolvedFPS, sourceDuration: resolvedDuration, cuts: [])
+        try saveEDL(initialEDL, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: initialEDL, in: projectDir)
+
+        try? TakeHandoffStore.linkEditProject(for: stdTake, projectDirName: projectDir.lastPathComponent)
+        return (state, true)
+    }
+
+    // MARK: - 2. transcribe_take
+
+    public func transcribeTake(
+        projectDir: URL,
+        engine: String = "auto",
+        language: String = "en",
+        force: Bool = false
+    ) throws -> (transcript: CatchTranscriptDocument, outputWords: [TranscriptWord], engineUsed: String) {
+        let state = try loadState(in: projectDir)
+        let sourceTranscriptPath = Self.sourceTranscriptURL(in: projectDir)
+
+        let transcript: CatchTranscriptDocument
+        if !force, let existing = try? loadTranscript(at: sourceTranscriptPath) {
+            transcript = existing
+        } else {
+            let audioSource = state.streams.mic ?? state.streams.screen ?? state.streams.camera ?? state.streams.primary
+            transcript = try generateSourceTranscript(
+                projectDir: projectDir,
+                audioSourcePath: audioSource,
+                primaryTakeURL: URL(fileURLWithPath: state.sourceTakePath),
+                requestedEngine: engine,
+                language: language
+            )
+            try writeJSON(transcript, to: sourceTranscriptPath)
+        }
+
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        let outputWords = try remapTranscript(transcript: transcript, edl: edl, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return (transcript, outputWords, transcript.engine)
+    }
+
+    // MARK: - 3. cut_by_transcript
+
+    public func cutByTranscript(
+        projectDir: URL,
+        removeRanges: [(start: Double, end: Double, reason: String?)],
+        removePhrases: [String] = [],
+        removeWordIndices: [Int] = [],
+        fps: Double? = nil
+    ) throws -> (edl: CatchEDLFile, outputWordsCount: Int, remappedEvents: Int) {
+        var state = try loadState(in: projectDir)
+        let effectiveFPS = fps.map { max(1.0, $0) } ?? state.fps
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+
+        var newCuts: [CatchEDLCut] = []
+        for range in removeRanges {
+            guard range.start.isFinite, range.end.isFinite, range.end > range.start, range.start >= 0 else {
+                throw CatchEditError.invalidArguments("Cut range must satisfy 0 <= start < end.")
+            }
+            newCuts.append(CatchEDLCut(start: range.start, end: range.end, origin: "manual", reason: range.reason))
+        }
+
+        let sourceTranscript = try? loadTranscript(at: Self.sourceTranscriptURL(in: projectDir))
+        if !removeWordIndices.isEmpty || !removePhrases.isEmpty {
+            guard let words = sourceTranscript?.words, !words.isEmpty else {
+                throw CatchEditError.invalidArguments("Transcript is required before cutting by phrases or word indices. Run transcribe_take first.")
+            }
+            for idx in removeWordIndices {
+                guard idx >= 0, idx < words.count else {
+                    throw CatchEditError.invalidArguments("Word index \(idx) out of range (0..<\(words.count)).")
+                }
+                let w = words[idx]
+                if w.end > w.start {
+                    newCuts.append(CatchEDLCut(start: w.start, end: w.end, origin: "manual", reason: "word:\(w.text)"))
+                }
+            }
+            for phrase in removePhrases {
+                let targetWords = Self.normalizeWords(phrase)
+                guard !targetWords.isEmpty else { continue }
+                let matched = Self.findPhraseRanges(wordsToMatch: targetWords, in: words)
+                for (s, e) in matched {
+                    newCuts.append(CatchEDLCut(start: s, end: e, origin: "retake", reason: "phrase:\(phrase)"))
+                }
+            }
+        }
+
+        guard !newCuts.isEmpty else {
+            throw CatchEditError.invalidArguments("No valid cut ranges, word indices, or matching phrases were found.")
+        }
+
+        let updatedEDL = CatchEDLFile(
+            fps: effectiveFPS,
+            sourceDuration: max(state.sourceDuration, edl.source_duration),
+            cuts: edl.cuts + newCuts
+        )
+        try saveEDL(updatedEDL, in: projectDir)
+
+        var outputWordsCount = 0
+        if let sourceTranscript {
+            let remapped = try remapTranscript(transcript: sourceTranscript, edl: updatedEDL, in: projectDir)
+            outputWordsCount = remapped.count
+        }
+
+        let remappedCount = remapDeclarativeEvents(state: &state, edl: updatedEDL)
+        state.fps = effectiveFPS
+        state.updatedAt = Date()
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: updatedEDL, in: projectDir)
+        return (updatedEDL, outputWordsCount, remappedCount)
+    }
+
+    // MARK: - 4. tighten_pauses
+
+    public func tightenPauses(
+        projectDir: URL,
+        maxPauseSeconds: Double = 0.35,
+        keepPauseSeconds: Double = 0.14,
+        noiseDB: Double = -38.0,
+        removeFillers: Bool = true,
+        fillerWords: [String] = ["um", "uh", "erm", "hmm"],
+        fps: Double? = nil
+    ) throws -> (edl: CatchEDLFile, addedCuts: Int, totalRemovedSeconds: Double, outputWordsCount: Int) {
+        guard maxPauseSeconds > keepPauseSeconds, keepPauseSeconds >= 0.05 else {
+            throw CatchEditError.invalidArguments("max_pause_seconds must exceed keep_pause_seconds (>= 0.05).")
+        }
+        var state = try loadState(in: projectDir)
+        let effectiveFPS = fps.map { max(1.0, $0) } ?? state.fps
+        let existingEDL = try loadOrCreateEDL(state: state, in: projectDir)
+        let onsetMargin = 1.0 / effectiveFPS
+
+        var detectedCuts: [CatchEDLCut] = []
+
+        // 1. Detect hard silences via FFmpeg silencedetect when available
+        let audioSource = state.streams.mic ?? state.streams.screen ?? state.streams.camera ?? state.streams.primary
+        if let ffmpeg = runtime.resolve(.ffmpeg).path, runtime.resolve(.ffmpeg).isAvailable {
+            let output = executor.execute(
+                executable: ffmpeg,
+                arguments: [
+                    "-hide_banner", "-i", audioSource,
+                    "-af", String(format: "silencedetect=noise=%.1fdB:d=%.2f", noiseDB, maxPauseSeconds),
+                    "-f", "null", "-"
+                ],
+                workingDirectory: projectDir,
+                environment: runtime.subprocessEnvironment(),
+                timeoutSeconds: 30
+            )
+            if let text = output?.combinedOutput {
+                for (silStart, silEnd) in Self.parseFFmpegSilenceDetect(text) {
+                    let gap = silEnd - silStart
+                    if gap > maxPauseSeconds {
+                        let cutStart = silStart + keepPauseSeconds
+                        let cutEnd = silEnd - onsetMargin
+                        if cutEnd - cutStart >= (1.0 / effectiveFPS) {
+                            detectedCuts.append(CatchEDLCut(start: cutStart, end: cutEnd, origin: "silence", reason: "ffmpeg_silence"))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Also inspect word-level transcript for long inter-word pauses & optional filler words
+        let sourceTranscript = try? loadTranscript(at: Self.sourceTranscriptURL(in: projectDir))
+        if let words = sourceTranscript?.words, !words.isEmpty {
+            for i in 1..<words.count {
+                let prev = words[i - 1]
+                let curr = words[i]
+                let gap = curr.start - prev.end
+                if gap > maxPauseSeconds {
+                    let cutStart = prev.end + keepPauseSeconds
+                    let cutEnd = curr.start - onsetMargin
+                    if cutEnd - cutStart >= (1.0 / effectiveFPS) {
+                        detectedCuts.append(CatchEDLCut(start: cutStart, end: cutEnd, origin: "silence", reason: "transcript_pause"))
+                    }
+                }
+            }
+            if removeFillers {
+                let fillerSet = Set(fillerWords.map { $0.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) })
+                for word in words {
+                    let normalized = word.text.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+                    if fillerSet.contains(normalized), word.end > word.start {
+                        detectedCuts.append(CatchEDLCut(start: word.start, end: word.end, origin: "filler", reason: "filler:\(normalized)"))
+                    }
+                }
+            }
+        }
+
+        let updatedEDL = CatchEDLFile(
+            fps: effectiveFPS,
+            sourceDuration: max(state.sourceDuration, existingEDL.source_duration),
+            cuts: existingEDL.cuts + detectedCuts
+        )
+        try saveEDL(updatedEDL, in: projectDir)
+
+        var outputWordsCount = 0
+        if let sourceTranscript {
+            let remapped = try remapTranscript(transcript: sourceTranscript, edl: updatedEDL, in: projectDir)
+            outputWordsCount = remapped.count
+        }
+        _ = remapDeclarativeEvents(state: &state, edl: updatedEDL)
+        state.fps = effectiveFPS
+        state.updatedAt = Date()
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: updatedEDL, in: projectDir)
+
+        let totalRemoved = updatedEDL.cuts.reduce(0.0) { $0 + ($1.end - $1.start) }
+        return (updatedEDL, detectedCuts.count, (totalRemoved * 1000).rounded() / 1000, outputWordsCount)
+    }
+
+    // MARK: - 5. set_layout_and_framing
+
+    public func setLayoutAndFraming(
+        projectDir: URL,
+        background: CatchBackgroundStyle? = nil,
+        padding: Double? = nil,
+        cornerRadius: Double? = nil,
+        shadow: Bool? = nil,
+        aspectRatio: String? = nil,
+        defaultLayout: String? = nil,
+        segments: [CatchLayoutSegment]? = nil
+    ) throws -> CatchEditProjectState {
+        var state = try loadState(in: projectDir)
+        if let aspectRatio {
+            guard CatchFramingConfig.validAspectRatios.contains(aspectRatio) else {
+                throw CatchEditError.invalidArguments("Unsupported aspect_ratio '\(aspectRatio)'. Use 16:9, 9:16, 1:1, or 4:5.")
+            }
+            state.framing.aspectRatio = aspectRatio
+            let dims = Self.dimensions(forAspectRatio: aspectRatio)
+            state.width = dims.width
+            state.height = dims.height
+        }
+        if let defaultLayout {
+            guard CatchFramingConfig.validLayouts.contains(defaultLayout) else {
+                throw CatchEditError.invalidArguments("Unsupported default_layout '\(defaultLayout)'.")
+            }
+            state.framing.defaultLayout = defaultLayout
+        }
+        if let background { state.framing.background = background }
+        if let padding {
+            guard padding >= 0, padding <= 300 else {
+                throw CatchEditError.invalidArguments("padding must be between 0 and 300.")
+            }
+            state.framing.padding = padding
+        }
+        if let cornerRadius {
+            guard cornerRadius >= 0, cornerRadius <= 120 else {
+                throw CatchEditError.invalidArguments("corner_radius must be between 0 and 120.")
+            }
+            state.framing.cornerRadius = cornerRadius
+        }
+        if let shadow { state.framing.shadow = shadow }
+
+        if let segments {
+            for seg in segments {
+                guard CatchFramingConfig.validLayouts.contains(seg.layout) else {
+                    throw CatchEditError.invalidArguments("Unsupported segment layout '\(seg.layout)'.")
+                }
+                guard seg.start >= 0, seg.end > seg.start else {
+                    throw CatchEditError.invalidArguments("Layout segment must have 0 <= start < end.")
+                }
+            }
+            state.layoutSegments = segments.sorted { $0.start < $1.start }
+        }
+
+        state.updatedAt = Date()
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return state
+    }
+
+    // MARK: - 6. add_zoom
+
+    public func addZoom(projectDir: URL, zoom: CatchZoomEvent) throws -> CatchEditProjectState {
+        guard zoom.start >= 0, zoom.end > zoom.start else {
+            throw CatchEditError.invalidArguments("Zoom must satisfy 0 <= start < end.")
+        }
+        guard zoom.targetX >= 0, zoom.targetX <= 1, zoom.targetY >= 0, zoom.targetY <= 1 else {
+            throw CatchEditError.invalidArguments("target_x and target_y must be normalized between 0 and 1.")
+        }
+        guard zoom.scale >= 1.05, zoom.scale <= 4.0 else {
+            throw CatchEditError.invalidArguments("Zoom scale must be between 1.05 and 4.0.")
+        }
+        var state = try loadState(in: projectDir)
+        state.zooms.removeAll { $0.id == zoom.id }
+        state.zooms.append(zoom)
+        state.zooms.sort { $0.start < $1.start }
+        state.updatedAt = Date()
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return state
+    }
+
+    // MARK: - 7. add_callout
+
+    public func addCallout(projectDir: URL, callout: CatchCalloutOverlay) throws -> CatchEditProjectState {
+        guard callout.start >= 0, callout.end > callout.start else {
+            throw CatchEditError.invalidArguments("Callout must satisfy 0 <= start < end.")
+        }
+        guard !callout.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CatchEditError.invalidArguments("Callout text must not be empty.")
+        }
+        guard CatchCalloutOverlay.validStyles.contains(callout.style) else {
+            throw CatchEditError.invalidArguments("Unsupported callout style '\(callout.style)'.")
+        }
+        guard callout.x >= 0, callout.x <= 1, callout.y >= 0, callout.y <= 1 else {
+            throw CatchEditError.invalidArguments("Callout x and y must be normalized between 0 and 1.")
+        }
+        var state = try loadState(in: projectDir)
+        state.callouts.removeAll { $0.id == callout.id }
+        state.callouts.append(callout)
+        state.callouts.sort { $0.start < $1.start }
+        state.updatedAt = Date()
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return state
+    }
+
+    // MARK: - 8. set_captions
+
+    public func setCaptions(projectDir: URL, config: CatchCaptionConfig) throws -> CatchEditProjectState {
+        guard CatchCaptionConfig.validStyles.contains(config.style) else {
+            throw CatchEditError.invalidArguments("Unsupported caption style '\(config.style)'.")
+        }
+        guard CatchCaptionConfig.validPositions.contains(config.position) else {
+            throw CatchEditError.invalidArguments("Unsupported caption position '\(config.position)'.")
+        }
+        guard config.fontSize >= 12, config.fontSize <= 140 else {
+            throw CatchEditError.invalidArguments("font_size must be between 12 and 140.")
+        }
+        guard config.maxWordsPerLine >= 1, config.maxWordsPerLine <= 16 else {
+            throw CatchEditError.invalidArguments("max_words_per_line must be between 1 and 16.")
+        }
+        var state = try loadState(in: projectDir)
+        state.captions = config
+        state.updatedAt = Date()
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return state
+    }
+
+    // MARK: - 9. add_motion_graphics
+
+    public func addMotionGraphics(projectDir: URL, scene: CatchMotionGraphicScene) throws -> CatchEditProjectState {
+        guard scene.start >= 0, scene.end > scene.start else {
+            throw CatchEditError.invalidArguments("Motion graphics scene must satisfy 0 <= start < end.")
+        }
+        guard CatchMotionGraphicScene.validTemplates.contains(scene.template) else {
+            throw CatchEditError.invalidArguments("Unsupported motion graphics template '\(scene.template)'.")
+        }
+        if scene.template == "custom_html", (scene.html?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            throw CatchEditError.invalidArguments("custom_html motion graphics require non-empty html.")
+        }
+        var state = try loadState(in: projectDir)
+        state.motionGraphics.removeAll { $0.id == scene.id }
+        state.motionGraphics.append(scene)
+        state.motionGraphics.sort { $0.start < $1.start }
+        state.updatedAt = Date()
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return state
+    }
+
+    // MARK: - 10. render_take
+
+    public struct RenderResult: Sendable {
+        public let version: String
+        public let outputMP4Path: String
+        public let compositionHTMLPath: String
+        public let command: [String]
+        public let dryRun: Bool
+        public let durationSeconds: Double?
+    }
+
+    public func renderTake(
+        projectDir: URL,
+        version requestedVersion: String? = nil,
+        quality: String = "standard",
+        dryRun: Bool = false
+    ) throws -> RenderResult {
+        let validQualities: Set<String> = ["draft", "standard", "high"]
+        guard validQualities.contains(quality) else {
+            throw CatchEditError.invalidArguments("quality must be draft, standard, or high.")
+        }
+        let state = try loadState(in: projectDir)
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+
+        let version = try allocateRenderVersion(requested: requestedVersion, in: projectDir)
+        let rendersDir = Self.rendersDirURL(in: projectDir)
+        try FileManager.default.createDirectory(at: rendersDir, withIntermediateDirectories: true)
+        let outputURL = rendersDir.appendingPathComponent("\(version).mp4").standardizedFileURL
+
+        try assertNonDestructiveOutput(outputURL, against: state)
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            throw CatchEditError.nonDestructiveViolation("Render version '\(version)' already exists. Choose a new version ID.")
+        }
+
+        let hf = runtime.resolve(.hyperframes)
+        guard hf.isAvailable, let hfExec = hf.path else {
+            throw CatchEditError.missingRuntimeTool("HyperFrames CLI (or Node.js 20+ with npx) is not installed. Run the Runtime Doctor in Catch Settings.")
+        }
+
+        let compDir = Self.compositionDirURL(in: projectDir)
+        let htmlPath = compDir.appendingPathComponent("index.html").path
+        var args = hf.commandArguments(appending: [
+            "render",
+            compDir.path,
+            "--output", outputURL.path,
+            "--quality", quality
+        ])
+        if quality == "draft" {
+            args.append(contentsOf: ["--fps", String(Int(min(30, state.fps)))])
+        }
+        let fullCommand = [hfExec] + args
+
+        if dryRun {
+            return RenderResult(
+                version: version,
+                outputMP4Path: outputURL.path,
+                compositionHTMLPath: htmlPath,
+                command: fullCommand,
+                dryRun: true,
+                durationSeconds: edl.output_duration
+            )
+        }
+
+        guard let proc = executor.execute(
+            executable: hfExec,
+            arguments: args,
+            workingDirectory: projectDir,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 300
+        ) else {
+            throw CatchEditError.commandFailed("HyperFrames render timed out or failed to launch.")
+        }
+        guard proc.exitCode == 0, FileManager.default.fileExists(atPath: outputURL.path) else {
+            let detail = proc.combinedOutput.prefix(600)
+            throw CatchEditError.commandFailed("HyperFrames render exited \(proc.exitCode): \(detail)")
+        }
+
+        // Register render version in `editor.py` project.json when available
+        registerRenderWithEditorPy(projectDir: projectDir, videoPath: outputURL.path, version: version)
+
+        let probed = probePrimaryVideo(at: outputURL)
+        return RenderResult(
+            version: version,
+            outputMP4Path: outputURL.path,
+            compositionHTMLPath: htmlPath,
+            command: fullCommand,
+            dryRun: false,
+            durationSeconds: probed.duration ?? edl.output_duration
+        )
+    }
+
+    // MARK: - 11. qa_take
+
+    public struct QAResult: @unchecked Sendable {
+        public let version: String
+        public let verdict: String
+        public let exitCode: Int32
+        public let reportJSONPath: String
+        public let reportMarkdownPath: String
+        public let inspectDirPath: String
+        public let report: [String: Any]
+    }
+
+    public func qaTake(
+        projectDir: URL,
+        version requestedVersion: String? = nil,
+        videoPath explicitVideoPath: String? = nil,
+        skipSemantic: Bool = true,
+        skipFrames: Bool = true,
+        requireLayers: [String] = ["technical"]
+    ) throws -> QAResult {
+        let state = try loadState(in: projectDir)
+        let resolvedVersion: String
+        let targetVideo: URL
+        if let explicitVideoPath, !explicitVideoPath.isEmpty {
+            targetVideo = URL(fileURLWithPath: explicitVideoPath).standardizedFileURL
+            resolvedVersion = requestedVersion ?? targetVideo.deletingPathExtension().lastPathComponent
+        } else {
+            let version = try resolveExistingRenderVersion(requested: requestedVersion, in: projectDir)
+            resolvedVersion = version
+            targetVideo = Self.rendersDirURL(in: projectDir).appendingPathComponent("\(version).mp4")
+        }
+        guard FileManager.default.fileExists(atPath: targetVideo.path) else {
+            throw CatchEditError.invalidArguments("Rendered video not found for QA: \(targetVideo.lastPathComponent)")
+        }
+
+        let qaTool = runtime.resolve(.videoQA)
+        guard qaTool.isAvailable, let qaDir = qaTool.path else {
+            throw CatchEditError.missingRuntimeTool("tools/video-qa is not installed or missing node_modules. Run `npm --prefix Tools/video-editor-agent/tools/video-qa ci`.")
+        }
+        let node = runtime.resolve(.node)
+        guard node.isAvailable, let nodePath = node.path else {
+            throw CatchEditError.missingRuntimeTool("Node.js 20+ is required to run video-qa.")
+        }
+
+        let outDir = Self.qaDirURL(in: projectDir).appendingPathComponent(resolvedVersion, isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let tsxBin = URL(fileURLWithPath: qaDir).appendingPathComponent("node_modules/.bin/tsx").path
+        let qaCli = URL(fileURLWithPath: qaDir).appendingPathComponent("cli/qa-video.ts").path
+        let executable: String
+        var args: [String]
+        if FileManager.default.isExecutableFile(atPath: tsxBin) {
+            executable = tsxBin
+            args = [qaCli]
+        } else {
+            executable = nodePath
+            args = ["--import", "tsx", qaCli]
+        }
+
+        args.append(contentsOf: [
+            "--lane", "hyperframes",
+            "--video", targetVideo.path,
+            "--source", state.sourceTakePath,
+            "--out", outDir.path,
+            "--json"
+        ])
+        let edlPath = Self.edlFileURL(in: projectDir).path
+        if FileManager.default.fileExists(atPath: edlPath) {
+            args.append(contentsOf: ["--edl", edlPath])
+        }
+        let placementPath = Self.compositionDirURL(in: projectDir).appendingPathComponent("manifest.json").path
+        if FileManager.default.fileExists(atPath: placementPath) {
+            args.append(contentsOf: ["--placement", placementPath])
+        }
+        let outputWordsPath = Self.outputTranscriptURL(in: projectDir).path
+        if FileManager.default.fileExists(atPath: outputWordsPath) {
+            args.append(contentsOf: ["--words", outputWordsPath, "--words-are-output"])
+        }
+        if skipSemantic { args.append("--skip-semantic") }
+        if skipFrames { args.append("--skip-frames") }
+        if !requireLayers.isEmpty {
+            args.append(contentsOf: ["--require-layers", requireLayers.joined(separator: ",")])
+        }
+
+        var env = runtime.subprocessEnvironment()
+        env["INIT_CWD"] = projectDir.path
+
+        guard let proc = executor.execute(
+            executable: executable,
+            arguments: args,
+            workingDirectory: URL(fileURLWithPath: qaDir, isDirectory: true),
+            environment: env,
+            timeoutSeconds: 180
+        ) else {
+            throw CatchEditError.commandFailed("video-qa timed out or failed to launch.")
+        }
+
+        let reportJSONURL = outDir.appendingPathComponent("qa-report.json")
+        let reportMDURL = outDir.appendingPathComponent("qa-report.md")
+        let inspectDirURL = outDir.appendingPathComponent("inspect", isDirectory: true)
+
+        var parsedReport: [String: Any] = [:]
+        if let data = try? Data(contentsOf: reportJSONURL),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            parsedReport = obj
+        } else if let data = proc.stdout.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            parsedReport = obj
+            try? data.write(to: reportJSONURL, options: .atomic)
+        }
+
+        let verdict: String
+        if let v = parsedReport["verdict"] as? String {
+            verdict = v
+        } else {
+            switch proc.exitCode {
+            case 0: verdict = "PASS"
+            case 1: verdict = "PASS_WITH_WARNINGS"
+            default: verdict = "FAIL"
+            }
+        }
+        if parsedReport.isEmpty && proc.exitCode != 0 {
+            throw CatchEditError.commandFailed("video-qa failed (exit \(proc.exitCode)): \(proc.combinedOutput.prefix(600))")
+        }
+
+        return QAResult(
+            version: resolvedVersion,
+            verdict: verdict,
+            exitCode: proc.exitCode,
+            reportJSONPath: reportJSONURL.path,
+            reportMarkdownPath: reportMDURL.path,
+            inspectDirPath: inspectDirURL.path,
+            report: parsedReport
+        )
+    }
+
+    // MARK: - 12. Local Review Canvas & here.now Handoff
+
+    public struct ReviewCanvasResult: Sendable {
+        public let reviewDirPath: String
+        public let indexHTMLPath: String
+        public let url: String?
+        public let port: Int?
+        public let mode: String
+    }
+
+    public func prepareLocalReviewCanvas(
+        projectDir: URL,
+        version: String? = nil,
+        port: Int = 0,
+        startServer: Bool = true
+    ) throws -> ReviewCanvasResult {
+        let state = try loadState(in: projectDir)
+        let reviewDir = Self.reviewDirURL(in: projectDir)
+        try FileManager.default.createDirectory(at: reviewDir, withIntermediateDirectories: true)
+
+        // Copy or link target video into review/ for clean directory-confined serving
+        let selectedVersion = version ?? state.versions.last?.version ?? "source"
+        let targetVideoPath: String
+        if let version, let match = state.versions.first(where: { $0.version == version }) {
+            targetVideoPath = match.mp4
+        } else if let latest = state.versions.last {
+            targetVideoPath = latest.mp4
+        } else {
+            targetVideoPath = state.streams.composite ?? state.sourceTakePath
+        }
+
+        let targetURL = URL(fileURLWithPath: targetVideoPath)
+        let reviewVideoName = "preview-\(selectedVersion).mp4"
+        let reviewVideoURL = reviewDir.appendingPathComponent(reviewVideoName)
+        if FileManager.default.fileExists(atPath: targetURL.path) {
+            try? FileManager.default.removeItem(at: reviewVideoURL)
+            try? FileManager.default.copyItem(at: targetURL, to: reviewVideoURL)
+        }
+
+        let manifestObj: [String: Any] = [
+            "name": state.name,
+            "take_id": state.takeID,
+            "active_version": selectedVersion,
+            "video": reviewVideoName,
+            "versions": state.versions.map { v in
+                [
+                    "version": v.version,
+                    "mp4": v.mp4,
+                    "qa_verdict": v.qa_verdict ?? "UNKNOWN",
+                    "review_url": v.review_url ?? ""
+                ]
+            }
+        ]
+        if let mData = try? JSONSerialization.data(withJSONObject: manifestObj, options: [.prettyPrinted, .sortedKeys]) {
+            try mData.write(to: reviewDir.appendingPathComponent("review-manifest.json"), options: .atomic)
+        }
+
+        let escapedName = Self.escapeHTML(state.name)
+        let escapedVersion = Self.escapeHTML(selectedVersion)
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <meta name="viewport" content="width=device-width,initial-scale=1" />
+          <title>Catch Review — \(escapedName) (\(escapedVersion))</title>
+          <style>
+            body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0b0f19; color: #f8fafc; display: flex; flex-direction: column; align-items: center; padding: 24px; }
+            .card { max-width: 1040px; width: 100%; background: #111827; border: 1px solid #1f2937; border-radius: 14px; padding: 20px; }
+            video { width: 100%; border-radius: 10px; background: #000; }
+            .meta { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+            .badge { background: #1d4ed8; color: #fff; font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px; }
+          </style>
+        </head>
+        <body>
+          <div class="card">
+            <div class="meta">
+              <h2>\(escapedName)</h2>
+              <span class="badge">\(escapedVersion)</span>
+            </div>
+            <video controls playsinline src="\(reviewVideoName)"></video>
+          </div>
+        </body>
+        </html>
+        """
+        let indexURL = reviewDir.appendingPathComponent("index.html")
+        try html.write(to: indexURL, atomically: true, encoding: .utf8)
+
+        guard startServer else {
+            return ReviewCanvasResult(
+                reviewDirPath: reviewDir.path,
+                indexHTMLPath: indexURL.path,
+                url: nil,
+                port: nil,
+                mode: "local_canvas"
+            )
+        }
+
+        // Reuse existing server if still running for this projectDir
+        let key = reviewDir.path
+        lock.lock()
+        if let existing = activeReviewServers[key], existing.process.isRunning {
+            lock.unlock()
+            return ReviewCanvasResult(
+                reviewDirPath: reviewDir.path,
+                indexHTMLPath: indexURL.path,
+                url: existing.url,
+                port: existing.port,
+                mode: "local_canvas"
+            )
+        }
+        lock.unlock()
+
+        let py = runtime.resolve(.python3)
+        let toolkit = runtime.resolve(.toolkit)
+        guard py.isAvailable, let pyPath = py.path, toolkit.isAvailable, let tkPath = toolkit.path else {
+            throw CatchEditError.missingRuntimeTool("Python 3.10+ and Tools/video-editor-agent are required to launch serve-review.py.")
+        }
+        let serverScript = URL(fileURLWithPath: tkPath).appendingPathComponent("scripts/serve-review.py").path
+        guard FileManager.default.fileExists(atPath: serverScript) else {
+            throw CatchEditError.missingRuntimeTool("scripts/serve-review.py not found in toolkit.")
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: pyPath)
+        process.arguments = ["-u", serverScript, "--directory", reviewDir.path, "--port", String(max(0, min(65535, port)))]
+        process.environment = runtime.subprocessEnvironment()
+        let outPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = Pipe()
+        try process.run()
+
+        // Non-blocking poll on stdout fd so we never block on serve_forever()
+        var serverURL: String?
+        let fd = outPipe.fileHandleForReading.fileDescriptor
+        let deadline = Date().addingTimeInterval(4.0)
+        var buffer = Data()
+        var readBuf = [UInt8](repeating: 0, count: 512)
+        while Date() < deadline {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, 100)
+            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = Darwin.read(fd, &readBuf, readBuf.count)
+                if n > 0 {
+                    buffer.append(contentsOf: readBuf.prefix(n))
+                    if let text = String(data: buffer, encoding: .utf8),
+                       let line = text.split(separator: "\n").first(where: { $0.contains("http://127.0.0.1:") }),
+                       let range = line.range(of: "http://127.0.0.1:[0-9]+/", options: .regularExpression) {
+                        serverURL = String(line[range])
+                        break
+                    }
+                } else {
+                    break
+                }
+            } else if ready < 0 && errno != EINTR {
+                break
+            } else if !process.isRunning {
+                break
+            }
+        }
+
+        guard let finalURL = serverURL,
+              let parsedPort = URL(string: finalURL)?.port else {
+            if process.isRunning { process.terminate() }
+            throw CatchEditError.commandFailed("serve-review.py did not report a listening URL.")
+        }
+
+        lock.lock()
+        activeReviewServers[key] = (process, parsedPort, finalURL)
+        lock.unlock()
+
+        return ReviewCanvasResult(
+            reviewDirPath: reviewDir.path,
+            indexHTMLPath: indexURL.path,
+            url: finalURL,
+            port: parsedPort,
+            mode: "local_canvas"
+        )
+    }
+
+    // MARK: - Non-Destructive Safety & Import
+
+    public func assertNonDestructiveOutput(_ candidateURL: URL, against state: CatchEditProjectState) throws {
+        let candidate = candidateURL.standardizedFileURL.path
+        let protected = [
+            state.sourceTakePath,
+            state.streams.primary,
+            state.streams.composite,
+            state.streams.screen,
+            state.streams.camera,
+            state.streams.mic,
+            state.streams.systemAudio
+        ].compactMap { $0 }.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+
+        if protected.contains(candidate) {
+            throw CatchEditError.nonDestructiveViolation("Refusing to overwrite raw source recording: \(candidateURL.lastPathComponent)")
+        }
+    }
+
+    public func recordImportedVersion(
+        projectDir: URL,
+        version: TakeEditedVersionRecord
+    ) throws -> CatchEditProjectState {
+        var state = try loadState(in: projectDir)
+        let renderedURL = URL(fileURLWithPath: version.mp4).standardizedFileURL
+        try assertNonDestructiveOutput(renderedURL, against: state)
+        state.versions.removeAll { $0.version == version.version }
+        state.versions.append(version)
+        state.updatedAt = Date()
+        try saveState(state, in: projectDir)
+        try? TakeHandoffStore.linkEditProject(
+            for: URL(fileURLWithPath: state.sourceTakePath),
+            projectDirName: projectDir.lastPathComponent,
+            versionRecord: version
+        )
+        return state
+    }
+
+    // MARK: - State & EDL I/O
+
+    public func loadState(in projectDir: URL) throws -> CatchEditProjectState {
+        let url = Self.stateFileURL(in: projectDir)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw CatchEditError.projectNotInitialized("Edit project is not initialized at \(projectDir.lastPathComponent). Call init_edit_project first.")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(CatchEditProjectState.self, from: Data(contentsOf: url))
+    }
+
+    public func saveState(_ state: CatchEditProjectState, in projectDir: URL) throws {
+        try writeJSON(state, to: Self.stateFileURL(in: projectDir))
+    }
+
+    public func loadOrCreateEDL(state: CatchEditProjectState, in projectDir: URL) throws -> CatchEDLFile {
+        let url = Self.edlFileURL(in: projectDir)
+        if FileManager.default.fileExists(atPath: url.path) {
+            return try JSONDecoder().decode(CatchEDLFile.self, from: Data(contentsOf: url))
+        }
+        let edl = CatchEDLFile(fps: state.fps, sourceDuration: state.sourceDuration, cuts: [])
+        try saveEDL(edl, in: projectDir)
+        return edl
+    }
+
+    public func saveEDL(_ edl: CatchEDLFile, in projectDir: URL) throws {
+        try writeJSON(edl, to: Self.edlFileURL(in: projectDir))
+    }
+
+    public func loadTranscript(at url: URL) throws -> CatchTranscriptDocument {
+        try JSONDecoder().decode(CatchTranscriptDocument.self, from: Data(contentsOf: url))
+    }
+
+    private func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(value).write(to: url, options: .atomic)
+    }
+
+    // MARK: - Composition, Placement Manifest & Storyboard Generation
+
+    public func regenerateComposition(
+        state: CatchEditProjectState,
+        edl: CatchEDLFile,
+        in projectDir: URL
+    ) throws {
+        let compDir = Self.compositionDirURL(in: projectDir)
+        try FileManager.default.createDirectory(at: compDir, withIntermediateDirectories: true)
+
+        let duration = max(0.1, edl.output_duration > 0 ? edl.output_duration : state.sourceDuration)
+        let outputWords = (try? JSONDecoder().decode([TranscriptWord].self, from: Data(contentsOf: Self.outputTranscriptURL(in: projectDir)))) ?? []
+
+        // 1. composition.json
+        var streamDict: [String: Any] = ["primary": state.streams.primary]
+        if let screen = state.streams.screen { streamDict["screen"] = screen }
+        if let camera = state.streams.camera { streamDict["camera"] = camera }
+        if let mic = state.streams.mic { streamDict["mic"] = mic }
+        if let sys = state.streams.systemAudio { streamDict["system_audio"] = sys }
+
+        let compConfig: [String: Any] = [
+            "schemaVersion": 1,
+            "id": state.takeID,
+            "name": state.name,
+            "width": state.width,
+            "height": state.height,
+            "fps": state.fps,
+            "duration": duration,
+            "streams": streamDict,
+            "framing": [
+                "background_type": state.framing.background.type,
+                "background_value": state.framing.background.value,
+                "padding": state.framing.padding,
+                "corner_radius": state.framing.cornerRadius,
+                "shadow": state.framing.shadow,
+                "aspect_ratio": state.framing.aspectRatio,
+                "default_layout": state.framing.defaultLayout
+            ],
+            "layout_segments_count": state.layoutSegments.count,
+            "zooms_count": state.zooms.count,
+            "callouts_count": state.callouts.count,
+            "captions_enabled": state.captions.enabled,
+            "motion_graphics_count": state.motionGraphics.count
+        ]
+        if let compData = try? JSONSerialization.data(withJSONObject: compConfig, options: [.prettyPrinted, .sortedKeys]) {
+            try compData.write(to: compDir.appendingPathComponent("composition.json"), options: .atomic)
+        }
+
+        // 2. manifest.json (HyperFrames placement manifest for tools/video-qa --lane hyperframes)
+        var placements: [[String: Any]] = []
+        for callout in state.callouts {
+            placements.append([
+                "id": callout.id,
+                "label": callout.text,
+                "start": callout.start,
+                "end": callout.end,
+                "dur": max(0.05, callout.end - callout.start),
+                "kind": "graphic",
+                "track": "callouts",
+                "text": callout.text
+            ])
+        }
+        for mg in state.motionGraphics {
+            placements.append([
+                "id": mg.id,
+                "label": mg.title ?? mg.template,
+                "start": mg.start,
+                "end": mg.end,
+                "dur": max(0.05, mg.end - mg.start),
+                "kind": "card",
+                "track": "motion_graphics",
+                "text": [mg.title, mg.subtitle].compactMap { $0 }.joined(separator: " — ")
+            ])
+        }
+        if state.captions.enabled && !outputWords.isEmpty {
+            let captionLines = Self.groupCaptionLines(words: outputWords, maxWordsPerLine: state.captions.maxWordsPerLine)
+            for (idx, line) in captionLines.enumerated() {
+                placements.append([
+                    "id": "caption-\(idx)",
+                    "label": line.text,
+                    "start": line.start,
+                    "end": line.end,
+                    "dur": max(0.05, line.end - line.start),
+                    "kind": "caption",
+                    "track": "captions",
+                    "text": line.text
+                ])
+            }
+        }
+        let manifestData = try JSONSerialization.data(withJSONObject: placements, options: [.prettyPrinted, .sortedKeys])
+        try manifestData.write(to: compDir.appendingPathComponent("manifest.json"), options: .atomic)
+
+        // 3. storyboard.json (for tools/video-qa qa:storyboard)
+        var storyboardElements: [[String: Any]] = []
+        for callout in state.callouts {
+            storyboardElements.append(["id": callout.id, "start": callout.start, "end": callout.end])
+        }
+        for mg in state.motionGraphics {
+            storyboardElements.append(["id": mg.id, "start": mg.start, "end": mg.end])
+        }
+        let storyboard: [String: Any] = ["version": 1, "elements": storyboardElements]
+        let sbData = try JSONSerialization.data(withJSONObject: storyboard, options: [.prettyPrinted, .sortedKeys])
+        try sbData.write(to: compDir.appendingPathComponent("storyboard.json"), options: .atomic)
+
+        // 4. index.html (HyperFrames deterministic composition)
+        let bgCSS: String
+        if state.framing.background.type == "gradient", let stops = state.framing.background.gradient, stops.count >= 2 {
+            bgCSS = "linear-gradient(135deg, \(stops.joined(separator: ", ")))"
+        } else {
+            bgCSS = state.framing.background.value
+        }
+        let shadowCSS = state.framing.shadow ? "0 24px 64px rgba(0,0,0,0.45)" : "none"
+
+        let screenRel = state.streams.screen.map { Self.relativePath(from: compDir, to: URL(fileURLWithPath: $0)) }
+        let cameraRel = state.streams.camera.map { Self.relativePath(from: compDir, to: URL(fileURLWithPath: $0)) }
+        let audioRel = (state.streams.mic ?? state.streams.primary)
+        let audioRelPath = Self.relativePath(from: compDir, to: URL(fileURLWithPath: audioRel))
+
+        var overlayHTML = ""
+        for callout in state.callouts {
+            let dur = max(0.05, callout.end - callout.start)
+            let leftPct = String(format: "%.2f%%", callout.x * 100.0)
+            let topPct = String(format: "%.2f%%", callout.y * 100.0)
+            overlayHTML += """
+              <div id="\(Self.escapeHTML(callout.id))" class="catch-callout style-\(Self.escapeHTML(callout.style))" data-start="\(callout.start)" data-duration="\(dur)" style="left:\(leftPct);top:\(topPct);--accent:\(Self.escapeHTML(callout.accentColor));">\(Self.escapeHTML(callout.text))</div>\n
+            """
+        }
+        for mg in state.motionGraphics {
+            let dur = max(0.05, mg.end - mg.start)
+            let takeoverClass = mg.takeover ? " takeover" : ""
+            let inner: String
+            if mg.template == "custom_html", let rawHTML = mg.html {
+                inner = rawHTML
+            } else {
+                let titleHTML = mg.title.map { "<h1>\(Self.escapeHTML($0))</h1>" } ?? ""
+                let subHTML = mg.subtitle.map { "<p>\(Self.escapeHTML($0))</p>" } ?? ""
+                inner = "\(titleHTML)\(subHTML)"
+            }
+            overlayHTML += """
+              <section id="\(Self.escapeHTML(mg.id))" class="catch-mg template-\(Self.escapeHTML(mg.template))\(takeoverClass)" data-start="\(mg.start)" data-duration="\(dur)">\(inner)</section>\n
+            """
+        }
+
+        let stateJSON = String(decoding: (try? JSONEncoder().encode(state)) ?? Data("{}".utf8), as: UTF8.self)
+            .replacingOccurrences(of: "</script>", with: "<\\/script>")
+        let wordsJSON = String(decoding: (try? JSONEncoder().encode(outputWords)) ?? Data("[]".utf8), as: UTF8.self)
+            .replacingOccurrences(of: "</script>", with: "<\\/script>")
+
+        let screenTag = screenRel.map { "<video id=\"stream-screen\" data-track=\"screen\" src=\"\(Self.escapeHTML($0))\" muted playsinline></video>" } ?? ""
+        let cameraTag = cameraRel.map { "<video id=\"stream-camera\" data-track=\"camera\" src=\"\(Self.escapeHTML($0))\" muted playsinline></video>" } ?? ""
+
+        let html = """
+        <!doctype html>
+        <html lang="en">
+        <head>
+          <meta charset="utf-8" />
+          <title>\(Self.escapeHTML(state.name))</title>
+          <style>
+            * { box-sizing: border-box; }
+            html, body { margin: 0; width: \(state.width)px; height: \(state.height)px; overflow: hidden; background: \(bgCSS); font-family: \(state.captions.fontFamily); }
+            #stage { position: relative; width: 100%; height: 100%; padding: \(state.framing.padding)px; display: flex; align-items: center; justify-content: center; }
+            .media-frame { position: relative; width: 100%; height: 100%; border-radius: \(state.framing.cornerRadius)px; overflow: hidden; box-shadow: \(shadowCSS); background: #000; }
+            video { width: 100%; height: 100%; object-fit: cover; display: block; }
+            #stream-camera { position: absolute; right: 28px; bottom: 28px; width: 22%; height: auto; aspect-ratio: 16 / 9; border-radius: 18px; border: 3px solid rgba(255,255,255,0.28); box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
+            .catch-callout { position: absolute; transform: translate(-50%, -50%); background: var(--accent, #0D44E8); color: #fff; padding: 10px 18px; border-radius: 999px; font-weight: 700; font-size: 28px; box-shadow: 0 10px 28px rgba(0,0,0,0.35); }
+            .catch-mg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #fff; padding: 48px; }
+            .catch-mg.takeover { background: \(bgCSS); z-index: 20; }
+            .catch-mg h1 { font-size: 64px; margin: 0 0 14px; }
+            .catch-mg p { font-size: 32px; margin: 0; opacity: 0.85; }
+            #captions { position: absolute; left: 8%; right: 8%; text-align: center; font-size: \(state.captions.fontSize)px; font-weight: 800; color: #fff; text-shadow: 0 3px 14px rgba(0,0,0,0.75); z-index: 15; \(state.captions.position == "top" ? "top: 7%;" : (state.captions.position == "center" ? "top: 50%; transform: translateY(-50%);" : "bottom: 7%;")) }
+          </style>
+        </head>
+        <body>
+          <div id="root" data-composition-id="\(Self.escapeHTML(state.takeID))" data-width="\(state.width)" data-height="\(state.height)" data-fps="\(state.fps)" data-duration="\(duration)">
+            <div id="stage" data-default-layout="\(Self.escapeHTML(state.framing.defaultLayout))">
+              <div class="media-frame">
+                \(screenTag)
+                \(cameraTag)
+              </div>
+              <audio id="stream-audio" data-start="0" src="\(Self.escapeHTML(audioRelPath))"></audio>
+              \(overlayHTML)
+              \(state.captions.enabled ? "<div id=\"captions\" data-style=\"\(Self.escapeHTML(state.captions.style))\" data-highlight=\"\(Self.escapeHTML(state.captions.highlightColor))\"></div>" : "")
+            </div>
+          </div>
+          <script id="catch-edit-state" type="application/json">\(stateJSON)</script>
+          <script id="catch-words" type="application/json">\(wordsJSON)</script>
+        </body>
+        </html>
+        """
+        try html.write(to: compDir.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+    }
+
+    // MARK: - Toolkit Bridge Helpers (editor.py & remap-transcript.py)
+
+    private func initializeEditorPyProject(projectDir: URL, name: String, streams: CatchEditStreamPaths) {
+        let py = runtime.resolve(.python3)
+        let toolkit = runtime.resolve(.toolkit)
+        guard py.isAvailable, let pyPath = py.path, toolkit.isAvailable, let tkPath = toolkit.path else { return }
+        let editorPy = URL(fileURLWithPath: tkPath).appendingPathComponent("tools/editor/editor.py").path
+        guard FileManager.default.fileExists(atPath: editorPy) else { return }
+        let projectJSON = projectDir.appendingPathComponent("project.json")
+        guard !FileManager.default.fileExists(atPath: projectJSON.path) else { return }
+
+        var args = [editorPy, "project", "init", projectDir.path, "--name", name, "--lane", "branded-ad-edit"]
+        let sources = [streams.screen, streams.camera, streams.mic, streams.systemAudio].compactMap { $0 }
+        let uniqueSources = sources.isEmpty ? [streams.primary] : Array(NSOrderedSet(array: sources)) as? [String] ?? [streams.primary]
+        for src in uniqueSources where FileManager.default.fileExists(atPath: src) {
+            args.append(contentsOf: ["--source", src])
+        }
+        _ = executor.execute(
+            executable: pyPath,
+            arguments: args,
+            workingDirectory: projectDir,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 15
+        )
+    }
+
+    private func registerRenderWithEditorPy(projectDir: URL, videoPath: String, version: String) {
+        let py = runtime.resolve(.python3)
+        let toolkit = runtime.resolve(.toolkit)
+        guard py.isAvailable, let pyPath = py.path, toolkit.isAvailable, let tkPath = toolkit.path else { return }
+        let editorPy = URL(fileURLWithPath: tkPath).appendingPathComponent("tools/editor/editor.py").path
+        guard FileManager.default.fileExists(atPath: editorPy),
+              FileManager.default.fileExists(atPath: projectDir.appendingPathComponent("project.json").path) else { return }
+        _ = executor.execute(
+            executable: pyPath,
+            arguments: [editorPy, "project", "render", projectDir.path, videoPath, "--version", version],
+            workingDirectory: projectDir,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 15
+        )
+    }
+
+    private func remapTranscript(
+        transcript: CatchTranscriptDocument,
+        edl: CatchEDLFile,
+        in projectDir: URL
+    ) throws -> [TranscriptWord] {
+        let outputURL = Self.outputTranscriptURL(in: projectDir)
+        if edl.cuts.isEmpty {
+            try writeJSON(transcript.words, to: outputURL)
+            return transcript.words
+        }
+
+        // Prefer toolkit's `edl-tighten/scripts/remap-transcript.py` when Python + toolkit are available
+        let py = runtime.resolve(.python3)
+        let toolkit = runtime.resolve(.toolkit)
+        if py.isAvailable, let pyPath = py.path, toolkit.isAvailable, let tkPath = toolkit.path {
+            let remapScript = URL(fileURLWithPath: tkPath)
+                .appendingPathComponent(".claude/skills/edl-tighten/scripts/remap-transcript.py").path
+            if FileManager.default.fileExists(atPath: remapScript) {
+                let rawWordsURL = projectDir.appendingPathComponent(".words.source.tmp.json")
+                defer { try? FileManager.default.removeItem(at: rawWordsURL) }
+                try writeJSON(transcript.words, to: rawWordsURL)
+                let proc = executor.execute(
+                    executable: pyPath,
+                    arguments: [
+                        remapScript,
+                        rawWordsURL.path,
+                        "--cuts", Self.edlFileURL(in: projectDir).path,
+                        "--fps", String(edl.fps),
+                        "-o", outputURL.path
+                    ],
+                    workingDirectory: projectDir,
+                    environment: runtime.subprocessEnvironment(),
+                    timeoutSeconds: 20
+                )
+                if proc?.exitCode == 0,
+                   let data = try? Data(contentsOf: outputURL),
+                   let remapped = try? JSONDecoder().decode([TranscriptWord].self, from: data) {
+                    return remapped
+                }
+            }
+        }
+
+        // Exact pure-Swift fallback matching remap-transcript.py semantics
+        var remapped: [TranscriptWord] = []
+        for w in transcript.words {
+            let fullyCut = edl.cuts.contains { $0.start - 1e-6 <= w.start && w.end <= $0.end + 1e-6 }
+            if fullyCut { continue }
+            let ns = edl.mapSourceTimeToOutput(w.start)
+            let ne = max(ns, edl.mapSourceTimeToOutput(w.end))
+            remapped.append(TranscriptWord(text: w.text, start: ns, end: ne, confidence: w.confidence))
+        }
+        try writeJSON(remapped, to: outputURL)
+        return remapped
+    }
+
+    private func remapDeclarativeEvents(state: inout CatchEditProjectState, edl: CatchEDLFile) -> Int {
+        guard !edl.cuts.isEmpty else { return 0 }
+        var count = 0
+        state.layoutSegments = state.layoutSegments.compactMap { seg in
+            let ns = edl.mapSourceTimeToOutput(seg.start)
+            let ne = edl.mapSourceTimeToOutput(seg.end)
+            guard ne > ns + 1e-4 else { return nil }
+            var copy = seg; copy.start = ns; copy.end = ne; count += 1; return copy
+        }
+        state.zooms = state.zooms.compactMap { zoom in
+            let ns = edl.mapSourceTimeToOutput(zoom.start)
+            let ne = edl.mapSourceTimeToOutput(zoom.end)
+            guard ne > ns + 1e-4 else { return nil }
+            var copy = zoom; copy.start = ns; copy.end = ne; count += 1; return copy
+        }
+        state.callouts = state.callouts.compactMap { callout in
+            let ns = edl.mapSourceTimeToOutput(callout.start)
+            let ne = edl.mapSourceTimeToOutput(callout.end)
+            guard ne > ns + 1e-4 else { return nil }
+            var copy = callout; copy.start = ns; copy.end = ne; count += 1; return copy
+        }
+        state.motionGraphics = state.motionGraphics.compactMap { mg in
+            let ns = edl.mapSourceTimeToOutput(mg.start)
+            let ne = edl.mapSourceTimeToOutput(mg.end)
+            guard ne > ns + 1e-4 else { return nil }
+            var copy = mg; copy.start = ns; copy.end = ne; count += 1; return copy
+        }
+        return count
+    }
+
+    private func generateSourceTranscript(
+        projectDir: URL,
+        audioSourcePath: String,
+        primaryTakeURL: URL,
+        requestedEngine: String,
+        language: String
+    ) throws -> CatchTranscriptDocument {
+        let validEngines: Set<String> = ["auto", "hyperframes", "whisper", "captions_sidecar"]
+        guard validEngines.contains(requestedEngine) else {
+            throw CatchEditError.invalidArguments("engine must be auto, hyperframes, whisper, or captions_sidecar.")
+        }
+
+        // 1. Explicit or fallback Catch captions sidecar (.catch-captions.json)
+        if requestedEngine == "captions_sidecar" {
+            if let cues = TakeCaptions.load(for: primaryTakeURL), !cues.isEmpty {
+                return CatchTranscriptDocument(
+                    engine: "captions_sidecar",
+                    language: language,
+                    sourceAudioPath: audioSourcePath,
+                    words: Self.expandCuesToWords(cues)
+                )
+            }
+            throw CatchEditError.invalidArguments("No Catch captions sidecar found for \(primaryTakeURL.lastPathComponent).")
+        }
+
+        // 2. Try `npx hyperframes transcribe` when requested or in auto mode
+        if requestedEngine == "hyperframes" || requestedEngine == "auto" {
+            let hf = runtime.resolve(.hyperframes)
+            if hf.isAvailable, let hfPath = hf.path {
+                let outFile = projectDir.appendingPathComponent(".hf-transcribe.tmp.json")
+                defer { try? FileManager.default.removeItem(at: outFile) }
+                let args = hf.commandArguments(appending: ["transcribe", audioSourcePath, "--output", outFile.path])
+                if let proc = executor.execute(
+                    executable: hfPath,
+                    arguments: args,
+                    workingDirectory: projectDir,
+                    environment: runtime.subprocessEnvironment(),
+                    timeoutSeconds: 180
+                ), proc.exitCode == 0 {
+                    if let data = (try? Data(contentsOf: outFile)) ?? proc.stdout.data(using: .utf8),
+                       let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
+                        return CatchTranscriptDocument(
+                            engine: "hyperframes",
+                            language: language,
+                            sourceAudioPath: audioSourcePath,
+                            words: parsed
+                        )
+                    }
+                }
+                if requestedEngine == "hyperframes" {
+                    throw CatchEditError.commandFailed("hyperframes transcribe did not produce word timestamps.")
+                }
+            } else if requestedEngine == "hyperframes" {
+                throw CatchEditError.missingRuntimeTool("HyperFrames CLI is unavailable.")
+            }
+        }
+
+        // 3. Try local `whisper-cli` when requested or in auto mode (if WHISPER_MODEL is configured)
+        if requestedEngine == "whisper" || requestedEngine == "auto" {
+            let whisper = runtime.resolve(.whisper)
+            let env = runtime.subprocessEnvironment()
+            let modelPath = env["WHISPER_MODEL"]
+            if whisper.isAvailable, whisper.source != .npxFallback, let whisperPath = whisper.path, let modelPath, FileManager.default.fileExists(atPath: modelPath) {
+                let prefix = projectDir.appendingPathComponent(".whisper-out.tmp")
+                let jsonOut = URL(fileURLWithPath: prefix.path + ".json")
+                defer { try? FileManager.default.removeItem(at: jsonOut) }
+                let args = ["-m", modelPath, "-f", audioSourcePath, "-l", language, "-ojf", "-of", prefix.path]
+                if let proc = executor.execute(
+                    executable: whisperPath,
+                    arguments: args,
+                    workingDirectory: projectDir,
+                    environment: env,
+                    timeoutSeconds: 180
+                ), proc.exitCode == 0, let data = try? Data(contentsOf: jsonOut),
+                   let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
+                    return CatchTranscriptDocument(
+                        engine: "whisper-cli",
+                        language: language,
+                        sourceAudioPath: audioSourcePath,
+                        words: parsed
+                    )
+                }
+                if requestedEngine == "whisper" {
+                    throw CatchEditError.commandFailed("whisper-cli did not produce word timestamps.")
+                }
+            } else if requestedEngine == "whisper" {
+                throw CatchEditError.missingRuntimeTool("whisper-cli and WHISPER_MODEL are required when engine='whisper'.")
+            }
+        }
+
+        // 4. Auto fallback to existing Catch captions sidecar if present
+        if let cues = TakeCaptions.load(for: primaryTakeURL), !cues.isEmpty {
+            return CatchTranscriptDocument(
+                engine: "captions_sidecar",
+                language: language,
+                sourceAudioPath: audioSourcePath,
+                words: Self.expandCuesToWords(cues)
+            )
+        }
+
+        throw CatchEditError.missingRuntimeTool("No transcription engine produced output. Install whisper-cli + WHISPER_MODEL, configure HyperFrames, or generate Catch captions first.")
+    }
+
+    // MARK: - Parsing & Utility Helpers
+
+    static func expandCuesToWords(_ cues: [CaptionCue]) -> [TranscriptWord] {
+        var words: [TranscriptWord] = []
+        for cue in cues {
+            let tokens = cue.text.split { $0.isWhitespace || $0.isNewline }.map(String.init)
+            guard !tokens.isEmpty else { continue }
+            let totalDuration = max(0.05, cue.end - cue.start)
+            let step = totalDuration / Double(tokens.count)
+            for (idx, token) in tokens.enumerated() {
+                let s = ((cue.start + Double(idx) * step) * 1000).rounded() / 1000
+                let e = ((cue.start + Double(idx + 1) * step) * 1000).rounded() / 1000
+                words.append(TranscriptWord(text: token, start: s, end: max(s + 0.01, e)))
+            }
+        }
+        return words
+    }
+
+    public static func parseWhisperWords(from data: Data) -> [TranscriptWord]? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        if let arr = json as? [[String: Any]] {
+            return arr.compactMap { item in
+                guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty,
+                      let start = item["start"] as? Double,
+                      let end = item["end"] as? Double else { return nil }
+                return TranscriptWord(text: text, start: start, end: end)
+            }
+        }
+        if let obj = json as? [String: Any] {
+            if let wordsArr = obj["words"] as? [[String: Any]] {
+                return wordsArr.compactMap { item in
+                    guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty,
+                          let start = item["start"] as? Double,
+                          let end = item["end"] as? Double else { return nil }
+                    return TranscriptWord(text: text, start: start, end: end)
+                }
+            }
+            if let segments = obj["transcription"] as? [[String: Any]] {
+                var words: [TranscriptWord] = []
+                for seg in segments {
+                    for tok in (seg["tokens"] as? [[String: Any]] ?? []) {
+                        guard let raw = tok["text"] as? String else { continue }
+                        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !t.isEmpty, !t.hasPrefix("[_"),
+                              let off = tok["offsets"] as? [String: Any],
+                              let from = off["from"] as? Double,
+                              let to = off["to"] as? Double else { continue }
+                        words.append(TranscriptWord(text: t, start: from / 1000.0, end: to / 1000.0))
+                    }
+                }
+                return words
+            }
+        }
+        return nil
+    }
+
+    public static func parseFFmpegSilenceDetect(_ output: String) -> [(start: Double, end: Double)] {
+        var ranges: [(Double, Double)] = []
+        var pendingStart: Double?
+        let startRegex = try? NSRegularExpression(pattern: #"silence_start:\s*([0-9]+(?:\.[0-9]+)?)"#)
+        let endRegex = try? NSRegularExpression(pattern: #"silence_end:\s*([0-9]+(?:\.[0-9]+)?)"#)
+        for line in output.split(separator: "\n").map(String.init) {
+            let ns = NSRange(line.startIndex..., in: line)
+            if let m = startRegex?.firstMatch(in: line, range: ns),
+               let r = Range(m.range(at: 1), in: line),
+               let val = Double(line[r]) {
+                pendingStart = val
+            } else if let m = endRegex?.firstMatch(in: line, range: ns),
+                      let r = Range(m.range(at: 1), in: line),
+                      let endVal = Double(line[r]),
+                      let startVal = pendingStart {
+                if endVal > startVal {
+                    ranges.append((startVal, endVal))
+                }
+                pendingStart = nil
+            }
+        }
+        return ranges
+    }
+
+    private static func normalizeWords(_ text: String) -> [String] {
+        text.lowercased()
+            .split { $0.isWhitespace || $0.isNewline }
+            .map { $0.trimmingCharacters(in: .punctuationCharacters) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func findPhraseRanges(wordsToMatch: [String], in words: [TranscriptWord]) -> [(Double, Double)] {
+        guard !wordsToMatch.isEmpty, words.count >= wordsToMatch.count else { return [] }
+        let normalized = words.map { $0.text.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.whitespaces)) }
+        var matches: [(Double, Double)] = []
+        var i = 0
+        while i <= normalized.count - wordsToMatch.count {
+            if Array(normalized[i..<(i + wordsToMatch.count)]) == wordsToMatch {
+                let s = words[i].start
+                let e = words[i + wordsToMatch.count - 1].end
+                if e > s { matches.append((s, e)) }
+                i += wordsToMatch.count
+            } else {
+                i += 1
+            }
+        }
+        return matches
+    }
+
+    private static func groupCaptionLines(words: [TranscriptWord], maxWordsPerLine: Int) -> [(start: Double, end: Double, text: String)] {
+        var lines: [(Double, Double, String)] = []
+        let limit = max(1, maxWordsPerLine)
+        var i = 0
+        while i < words.count {
+            let endIdx = min(words.count, i + limit)
+            let slice = words[i..<endIdx]
+            let text = slice.map(\.text).joined(separator: " ")
+            if let first = slice.first, let last = slice.last {
+                lines.append((first.start, max(first.start + 0.05, last.end), text))
+            }
+            i = endIdx
+        }
+        return lines
+    }
+
+    private static func dimensions(forAspectRatio ratio: String) -> (width: Int, height: Int) {
+        switch ratio {
+        case "9:16": return (1080, 1920)
+        case "1:1": return (1080, 1080)
+        case "4:5": return (1080, 1350)
+        default: return (1920, 1080)
+        }
+    }
+
+    private func allocateRenderVersion(requested: String?, in projectDir: URL) throws -> String {
+        if let requested = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+            let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+            guard requested.count <= 80, requested.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                throw CatchEditError.invalidArguments("Version must be a short filename-safe identifier.")
+            }
+            return requested
+        }
+        let rendersDir = Self.rendersDirURL(in: projectDir)
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: rendersDir.path)) ?? []
+        var maxIndex = 0
+        for name in existing where name.hasPrefix("v") && name.hasSuffix(".mp4") {
+            let numStr = name.dropFirst().dropLast(4)
+            if let num = Int(numStr) { maxIndex = max(maxIndex, num) }
+        }
+        return "v\(maxIndex + 1)"
+    }
+
+    private func resolveExistingRenderVersion(requested: String?, in projectDir: URL) throws -> String {
+        if let requested = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+            return requested
+        }
+        let rendersDir = Self.rendersDirURL(in: projectDir)
+        let existing = (try? FileManager.default.contentsOfDirectory(atPath: rendersDir.path)) ?? []
+        let versions = existing.filter { $0.hasSuffix(".mp4") }.sorted()
+        guard let latest = versions.last else {
+            throw CatchEditError.invalidArguments("No rendered MP4 found in \(projectDir.lastPathComponent)/renders/. Run render_take first or supply video_path.")
+        }
+        return String(latest.dropLast(4))
+    }
+
+    private func probePrimaryVideo(at url: URL) -> (width: Int?, height: Int?, duration: Double?) {
+        let asset = AVURLAsset(url: url)
+        let durSec = CMTimeGetSeconds(asset.duration)
+        let duration: Double? = (durSec.isFinite && durSec > 0) ? durSec : nil
+        if let track = asset.tracks(withMediaType: .video).first {
+            let rect = CGRect(origin: .zero, size: track.naturalSize).applying(track.preferredTransform)
+            let w = Int(abs(rect.width).rounded())
+            let h = Int(abs(rect.height).rounded())
+            return (w > 0 ? w : nil, h > 0 ? h : nil, duration)
+        }
+        return (nil, nil, duration)
+    }
+
+    private static func relativePath(from baseDir: URL, to targetURL: URL) -> String {
+        let baseComps = baseDir.standardizedFileURL.pathComponents
+        let targetComps = targetURL.standardizedFileURL.pathComponents
+        var common = 0
+        while common < min(baseComps.count, targetComps.count), baseComps[common] == targetComps[common] {
+            common += 1
+        }
+        let ups = Array(repeating: "..", count: baseComps.count - common)
+        let downs = Array(targetComps[common...])
+        return (ups + downs).joined(separator: "/")
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        let t = trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+}

@@ -13,16 +13,39 @@ final class LocalStudioBridge: ObservableObject {
     @Published var includeNotesInNextTake = false
     @Published var error: String?
     var editNotes = ""
+    var historyStore: HistoryStore = .shared
+    var editEngine: CatchEditEngine = CatchEditEngine()
+    var openReviewTakeHandler: (URL) -> Void = { TakeReviewWindowController.shared.show(url: $0) }
     private var takeNotes: (script: String, notes: String)?
-    private var selectedStamp: TakeMediaStamp?
-    private var selectedHandoff: TakeHandoff?
+    var selectedStamp: TakeMediaStamp?
+    var selectedHandoff: TakeHandoff?
     private var selectionRequest = UUID()
     private var listener: Int32 = -1
     private var generation = 0
+    private let stateLock = NSLock()
     private let queue = DispatchQueue(label: "com.catchapp.local-bridge", qos: .userInitiated)
+    let editingWorkQueue = DispatchQueue(label: "com.catchapp.local-bridge.editing", qos: .userInitiated)
     private let connectionSlots = DispatchSemaphore(value: 4)
     private var directory: String { "/tmp/catch-studio-\(getuid())" }
     var socketPath: String { directory + "/bridge.sock" }
+
+    static let editingActions: Set<String> = [
+        "list_takes",
+        "selected_take",
+        "init_edit_project",
+        "import_edited_take",
+        "open_review",
+        "transcribe_take",
+        "cut_by_transcript",
+        "tighten_pauses",
+        "set_layout_and_framing",
+        "add_zoom",
+        "add_callout",
+        "set_captions",
+        "add_motion_graphics",
+        "render_take",
+        "qa_take"
+    ]
 
     func enable() {
         guard !enabled else { return }
@@ -58,9 +81,12 @@ final class LocalStudioBridge: ObservableObject {
             let result = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
             guard result == 0 else { close(fd); throw BridgeError.system("Bind socket") }
             guard chmod(path, 0o600) == 0, listen(fd, 8) == 0 else { close(fd); unlink(path); throw BridgeError.system("Listen on socket") }
+            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
             listener = fd
+            stateLock.lock()
             generation += 1
             let currentGeneration = generation
+            stateLock.unlock()
             enabled = true
             error = nil
             queue.async { [weak self] in self?.acceptLoop(fd: fd, generation: currentGeneration) }
@@ -72,7 +98,10 @@ final class LocalStudioBridge: ObservableObject {
         enabled = false
         clearSelection()
         endCaptureSession()
+        editEngine.stopAllReviewServers()
+        stateLock.lock()
         generation += 1
+        stateLock.unlock()
         // The accept loop owns closing the descriptor so it cannot accept on a reused fd.
         if listener >= 0 { shutdown(listener, SHUT_RDWR); listener = -1 }
         unlink(socketPath)
@@ -157,15 +186,15 @@ final class LocalStudioBridge: ObservableObject {
         )
         try TakeHandoffStore.write(handoff, for: url)
     }
-    private func handoffURL(for url: URL) -> URL { TakeHandoffStore.handoffURL(for: url) }
-    private func mediaStamp(for url: URL) throws -> TakeMediaStamp {
+    func handoffURL(for url: URL) -> URL { TakeHandoffStore.handoffURL(for: url) }
+    func mediaStamp(for url: URL) throws -> TakeMediaStamp {
         do {
             return try TakeMediaStamp.from(url: url, requireMP4: true)
         } catch {
             throw BridgeError.message("Select a finished Catch MP4.")
         }
     }
-    private func readHandoff(for url: URL) throws -> TakeHandoff {
+    func readHandoff(for url: URL) throws -> TakeHandoff {
         do {
             return try TakeHandoffStore.read(for: url, verifyMediaStamp: true)
         } catch {
@@ -173,14 +202,33 @@ final class LocalStudioBridge: ObservableObject {
         }
     }
 
+    private func isActiveGeneration(_ target: Int) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return generation == target
+    }
+
     private func acceptLoop(fd: Int32, generation: Int) {
         defer { close(fd) }
-        while true {
-            let client = accept(fd, nil, nil)
-            if client < 0 {
+        while isActiveGeneration(generation) {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, 50)
+            if ready == 0 { continue }
+            if ready < 0 {
                 if errno == EINTR { continue }
                 break
             }
+            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                break
+            }
+            let client = accept(fd, nil, nil)
+            if client < 0 {
+                if errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                break
+            }
+            // Clear O_NONBLOCK inherited on client if any
+            let flags = fcntl(client, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(client, F_SETFL, flags & ~O_NONBLOCK) }
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)
             var peer: uid_t = 0
             var group: gid_t = 0
@@ -223,26 +271,35 @@ final class LocalStudioBridge: ObservableObject {
         guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { writeResponse(["error": "Invalid request."], to: client); return }
         let semaphore = DispatchSemaphore(value: 0)
         var response: [String: Any] = ["error": "Bridge request timed out."]
-        let operationDeadline = ProcessInfo.processInfo.systemUptime + 60
+        let action = request["action"] as? String
+        let isLongEditingAction = action == "render_take" || action == "qa_take" || action == "transcribe_take"
+        let operationTimeout: TimeInterval = isLongEditingAction ? 320 : 60
+        let operationDeadline = ProcessInfo.processInfo.systemUptime + operationTimeout
         DispatchQueue.main.async {
             guard ProcessInfo.processInfo.systemUptime < operationDeadline,
                   self.enabled, self.generation == generation else {
                 response = ["error": "Bridge session expired or was disabled."]; semaphore.signal(); return
             }
-            let action = request["action"] as? String
             let key = request["capture_key"] as? String
+            let isEditing = action.map { Self.editingActions.contains($0) } ?? false
             self.execute(request) { result in
                 response = self.enabled && self.generation == generation &&
-                    (action == "selected_take" || result["error"] != nil || (key != nil && self.captureKey == key))
+                    (isEditing || result["error"] != nil || (key != nil && self.captureKey == key))
                     ? result : ["error": "Bridge access was revoked. Check Catch for the action's status."]
                 semaphore.signal()
             }
         }
-        if semaphore.wait(timeout: .now() + 60) == .timedOut { writeResponse(["error": "Bridge request timed out."], to: client); return }
+        if semaphore.wait(timeout: .now() + operationTimeout) == .timedOut { writeResponse(["error": "Bridge request timed out."], to: client); return }
         writeResponse(response, to: client)
     }
     private func writeResponse(_ object: [String: Any], to fd: Int32) {
-        guard var data = try? JSONSerialization.data(withJSONObject: object) else { return }
+        var data: Data
+        if JSONSerialization.isValidJSONObject(object),
+           let encoded = try? JSONSerialization.data(withJSONObject: object) {
+            data = encoded
+        } else {
+            data = Data("{\"error\":\"Bridge response could not be serialized.\"}".utf8)
+        }
         data.append(10)
         data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { return }
@@ -257,11 +314,16 @@ final class LocalStudioBridge: ObservableObject {
     private func execute(_ request: [String: Any], completion: @escaping ([String: Any]) -> Void) {
         let studio = ScreenRecordingStudio.shared
         let action = request["action"] as? String
-        if action != "selected_take" {
+        let isEditingAction = action.map { Self.editingActions.contains($0) } ?? false
+        if !isEditingAction {
             guard let captureKey, request["capture_key"] as? String == captureKey else {
                 completion(["error": "Start a capture session in Catch and supply its session key."])
                 return
             }
+        }
+        if isEditingAction, let action {
+            executeEditingAction(action, request: request, completion: completion)
+            return
         }
         switch action {
         case "load_script":
@@ -320,38 +382,6 @@ final class LocalStudioBridge: ObservableObject {
             guard let data = rep.representation(using: .png, properties: [:]) else { completion(["error": "Could not encode screenshot."]); return }
             let item = HistoryStore.shared.recordCapture(image: cg, imageData: data, title: "Bridge Screenshot \(UUID().uuidString.prefix(6))", mediaType: .screenshot, fileExtension: "png")
             if FileManager.default.fileExists(atPath: item.filePath) { completion(["ok": true, "path": item.filePath]) } else { completion(["error": "Could not save screenshot."]) }
-        case "selected_take":
-            guard let url = selectedTake, let selectedStamp, let handoff = selectedHandoff else {
-                completion(["error": "Select a finished take in Catch first."]); return
-            }
-            do {
-                guard try mediaStamp(for: url) == selectedStamp, try readHandoff(for: url) == handoff else {
-                    throw BridgeError.message("The media or edit notes changed. Select the take again.")
-                }
-                var payload: [String: Any] = [
-                    "mp4_path": url.path,
-                    "handoff_path": handoffURL(for: url).path,
-                    "script": handoff.script,
-                    "edit_notes": handoff.edit_notes
-                ]
-                let folder = url.deletingLastPathComponent()
-                if let camera = handoff.camera_mp4 {
-                    payload["camera_mp4_path"] = folder.appendingPathComponent(camera).path
-                }
-                if let screen = handoff.screen_mp4 {
-                    payload["screen_mp4_path"] = folder.appendingPathComponent(screen).path
-                }
-                if let res = handoff.camera_resolution {
-                    payload["camera_resolution"] = res
-                }
-                if let mic = handoff.mic_wav {
-                    payload["mic_wav_path"] = folder.appendingPathComponent(mic).path
-                }
-                if let sys = handoff.system_audio_wav {
-                    payload["system_audio_wav_path"] = folder.appendingPathComponent(sys).path
-                }
-                completion(payload)
-            } catch { completion(["error": error.localizedDescription]) }
         default: completion(["error": "Unknown bridge action."])
         }
     }

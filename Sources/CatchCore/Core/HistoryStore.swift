@@ -15,6 +15,43 @@ public enum HistoryFilterTab: String, CaseIterable, Sendable {
     case gifs = "GIFs"
 }
 
+public struct EditedTakeVersion: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let sourceTakePath: String
+    public let version: String
+    public let renderedMP4Path: String
+    public let projectDirPath: String
+    public let qaVerdict: String?
+    public let qaReportPath: String?
+    public let reviewURL: String?
+    public let notes: String?
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        sourceTakePath: String,
+        version: String,
+        renderedMP4Path: String,
+        projectDirPath: String,
+        qaVerdict: String? = nil,
+        qaReportPath: String? = nil,
+        reviewURL: String? = nil,
+        notes: String? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.sourceTakePath = sourceTakePath
+        self.version = version
+        self.renderedMP4Path = renderedMP4Path
+        self.projectDirPath = projectDirPath
+        self.qaVerdict = qaVerdict
+        self.qaReportPath = qaReportPath
+        self.reviewURL = reviewURL
+        self.notes = notes
+        self.createdAt = createdAt
+    }
+}
+
 public struct CaptureHistoryItem: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let createdAt: Date
@@ -131,6 +168,23 @@ public final class HistoryStore: ObservableObject {
             DELETE FROM entries_search WHERE id = OLD.id;
             DELETE FROM entries_search_pending WHERE id = OLD.id;
         END;
+
+        CREATE TABLE IF NOT EXISTS edited_versions (
+            id TEXT PRIMARY KEY,
+            source_take_path TEXT NOT NULL,
+            version TEXT NOT NULL,
+            rendered_mp4_path TEXT NOT NULL,
+            project_dir_path TEXT NOT NULL,
+            qa_verdict TEXT,
+            qa_report_path TEXT,
+            review_url TEXT,
+            notes TEXT,
+            created_at REAL NOT NULL,
+            UNIQUE(source_take_path, version)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_edited_versions_source
+            ON edited_versions(source_take_path, created_at DESC);
         """
         queue.sync {
             var errMsg: UnsafeMutablePointer<CChar>?
@@ -213,6 +267,7 @@ public final class HistoryStore: ObservableObject {
         fileURL: URL,
         title: String,
         mediaType: CaptureMediaType = .video,
+        projectPath: String? = nil,
         createdAt: Date = Date()
     ) -> CaptureHistoryItem {
         let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
@@ -224,7 +279,7 @@ public final class HistoryStore: ObservableObject {
             title: title,
             mediaType: mediaType,
             filePath: fileURL.path,
-            projectPath: nil,
+            projectPath: projectPath,
             width: poster.width,
             height: poster.height,
             byteSize: byteSize,
@@ -234,6 +289,135 @@ public final class HistoryStore: ObservableObject {
         insertOrUpdate(item)
         reload()
         return item
+    }
+
+    @discardableResult
+    public func recordEditedVersion(
+        _ version: EditedTakeVersion,
+        registerInHistory: Bool = true
+    ) -> (EditedTakeVersion, CaptureHistoryItem?) {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let stdSource = URL(fileURLWithPath: version.sourceTakePath).standardizedFileURL.path
+        let stdRendered = URL(fileURLWithPath: version.renderedMP4Path).standardizedFileURL.path
+        let stdProject = URL(fileURLWithPath: version.projectDirPath).standardizedFileURL.path
+
+        let normalized = EditedTakeVersion(
+            id: version.id,
+            sourceTakePath: stdSource,
+            version: version.version,
+            renderedMP4Path: stdRendered,
+            projectDirPath: stdProject,
+            qaVerdict: version.qaVerdict,
+            qaReportPath: version.qaReportPath,
+            reviewURL: version.reviewURL,
+            notes: version.notes,
+            createdAt: version.createdAt
+        )
+
+        queue.sync {
+            let sql = """
+            INSERT OR REPLACE INTO edited_versions
+            (id, source_take_path, version, rendered_mp4_path, project_dir_path, qa_verdict, qa_report_path, review_url, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, normalized.id.uuidString, -1, transient)
+            sqlite3_bind_text(stmt, 2, normalized.sourceTakePath, -1, transient)
+            sqlite3_bind_text(stmt, 3, normalized.version, -1, transient)
+            sqlite3_bind_text(stmt, 4, normalized.renderedMP4Path, -1, transient)
+            sqlite3_bind_text(stmt, 5, normalized.projectDirPath, -1, transient)
+            if let v = normalized.qaVerdict { sqlite3_bind_text(stmt, 6, v, -1, transient) } else { sqlite3_bind_null(stmt, 6) }
+            if let v = normalized.qaReportPath { sqlite3_bind_text(stmt, 7, v, -1, transient) } else { sqlite3_bind_null(stmt, 7) }
+            if let v = normalized.reviewURL { sqlite3_bind_text(stmt, 8, v, -1, transient) } else { sqlite3_bind_null(stmt, 8) }
+            if let v = normalized.notes { sqlite3_bind_text(stmt, 9, v, -1, transient) } else { sqlite3_bind_null(stmt, 9) }
+            sqlite3_bind_double(stmt, 10, normalized.createdAt.timeIntervalSince1970)
+            sqlite3_step(stmt)
+        }
+
+        var historyItem: CaptureHistoryItem? = nil
+        if registerInHistory {
+            let renderedURL = URL(fileURLWithPath: stdRendered)
+            let sourceName = URL(fileURLWithPath: stdSource).deletingPathExtension().lastPathComponent
+            let poster = ScreenRecordingStudio.generatePosterImage(from: renderedURL, fallbackSize: CGSize(width: 640, height: 360))
+            historyItem = recordExistingMedia(
+                poster: poster,
+                fileURL: renderedURL,
+                title: "\(sourceName) [\(normalized.version)]",
+                mediaType: .video,
+                projectPath: stdProject,
+                createdAt: normalized.createdAt
+            )
+        }
+        return (normalized, historyItem)
+    }
+
+    public func editedVersions(forSourceTakePath sourcePath: String) -> [EditedTakeVersion] {
+        let stdSource = URL(fileURLWithPath: sourcePath).standardizedFileURL.path
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var results: [EditedTakeVersion] = []
+        queue.sync {
+            let sql = """
+            SELECT id, source_take_path, version, rendered_mp4_path, project_dir_path, qa_verdict, qa_report_path, review_url, notes, created_at
+            FROM edited_versions
+            WHERE source_take_path = ?
+            ORDER BY created_at ASC;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, stdSource, -1, transient)
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                guard let idStr = sqlite3_column_text(stmt, 0),
+                      let id = UUID(uuidString: String(cString: idStr)),
+                      let srcStr = sqlite3_column_text(stmt, 1),
+                      let verStr = sqlite3_column_text(stmt, 2),
+                      let mp4Str = sqlite3_column_text(stmt, 3),
+                      let projStr = sqlite3_column_text(stmt, 4) else { continue }
+                let qaVerdict = sqlite3_column_type(stmt, 5) == SQLITE_NULL ? nil : String(cString: sqlite3_column_text(stmt, 5))
+                let qaReport = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : String(cString: sqlite3_column_text(stmt, 6))
+                let reviewURL = sqlite3_column_type(stmt, 7) == SQLITE_NULL ? nil : String(cString: sqlite3_column_text(stmt, 7))
+                let notes = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? nil : String(cString: sqlite3_column_text(stmt, 8))
+                let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 9))
+                results.append(EditedTakeVersion(
+                    id: id,
+                    sourceTakePath: String(cString: srcStr),
+                    version: String(cString: verStr),
+                    renderedMP4Path: String(cString: mp4Str),
+                    projectDirPath: String(cString: projStr),
+                    qaVerdict: qaVerdict,
+                    qaReportPath: qaReport,
+                    reviewURL: reviewURL,
+                    notes: notes,
+                    createdAt: createdAt
+                ))
+            }
+        }
+        return results
+    }
+
+    public func videoTakes(limit: Int = 50) -> [CaptureHistoryItem] {
+        var loaded: [CaptureHistoryItem] = []
+        queue.sync {
+            let sql = """
+            SELECT id, created_at, title, media_type, file_path, project_path, width, height, byte_size, is_closed, closed_at
+            FROM history_items
+            WHERE media_type = 'video'
+            ORDER BY created_at DESC
+            LIMIT ?;
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(max(1, min(500, limit))))
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let item = readRow(stmt) {
+                    loaded.append(item)
+                }
+            }
+        }
+        return loaded
     }
 
     public func insertOrUpdate(_ item: CaptureHistoryItem) {
