@@ -18,9 +18,10 @@ public final class TakeReviewWindowController {
     public func show(bundle: RecordedTakeBundle) {
         DispatchQueue.main.async {
             let model = TakeReviewModel(bundle: bundle)
-            let window = NSWindow(contentRect: NSRect(x: 180, y: 140, width: 840, height: 700),
+            let window = NSWindow(contentRect: NSRect(x: 160, y: 100, width: 920, height: 820),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
+            window.minSize = NSSize(width: 760, height: 640)
             window.title = "Review Take — \(bundle.primaryVideoURL.lastPathComponent)"
             window.isReleasedWhenClosed = false
             window.contentView = NSHostingView(rootView: TakeReviewView(model: model))
@@ -95,15 +96,26 @@ public final class TakeReviewWindowController {
     }
 }
 
-private enum ReviewVideoTrack: String, CaseIterable {
+enum ReviewVideoTrack: String, CaseIterable {
     case composite = "Composite"
     case screen = "Screen"
     case camera = "Camera (Full-Res)"
 }
 
-private final class TakeReviewModel: ObservableObject {
+enum ReviewDeliveryTarget: String, CaseIterable, Identifiable {
+    case rawTake
+    case editedVersion
+    case trimmedCopy
+
+    var id: String { rawValue }
+}
+
+@MainActor
+final class TakeReviewModel: ObservableObject {
     let bundle: RecordedTakeBundle
+    let hyperFrames: HyperFramesEditController
     @Published var selectedTrack: ReviewVideoTrack
+    @Published private(set) var rawTrackURL: URL
     @Published private(set) var source: URL
     let player: AVPlayer
     @Published var duration: Double = 0
@@ -123,6 +135,7 @@ private final class TakeReviewModel: ObservableObject {
     @Published var playhead: Double = 0
     @Published var editedCopy: URL?
     @Published var shareEdited = false
+    @Published var deliveryTarget: ReviewDeliveryTarget = .rawTake
     private var timeObserver: Any?
     private var transcriptionRequestID = UUID()
 
@@ -136,6 +149,57 @@ private final class TakeReviewModel: ObservableObject {
 
     var hasBothVideoTracks: Bool {
         availableTracks.count > 1
+    }
+
+    var isViewingEditedVersion: Bool {
+        hyperFrames.activeEditedVersion != nil
+    }
+
+    var activeDisplayLabel: String {
+        if let edited = hyperFrames.activeEditedVersion {
+            return "Edited \(edited.version)"
+        }
+        return "Raw Take (\(selectedTrack.rawValue))"
+    }
+
+    var availableDeliveryTargets: [ReviewDeliveryTarget] {
+        var targets: [ReviewDeliveryTarget] = [.rawTake]
+        if hyperFrames.activeEditedVersion != nil || !hyperFrames.versions.isEmpty {
+            targets.append(.editedVersion)
+        }
+        if editedCopy != nil {
+            targets.append(.trimmedCopy)
+        }
+        return targets
+    }
+
+    var resolvedDeliveryURL: URL {
+        switch deliveryTarget {
+        case .rawTake:
+            return rawTrackURL
+        case .editedVersion:
+            if let active = hyperFrames.activeEditedVersion {
+                return URL(fileURLWithPath: active.renderedMP4Path)
+            }
+            if let latest = hyperFrames.versions.last {
+                return URL(fileURLWithPath: latest.renderedMP4Path)
+            }
+            return rawTrackURL
+        case .trimmedCopy:
+            return editedCopy ?? source
+        }
+    }
+
+    func deliveryLabel(for target: ReviewDeliveryTarget) -> String {
+        switch target {
+        case .rawTake:
+            return "Raw Take"
+        case .editedVersion:
+            let ver = hyperFrames.activeEditedVersion?.version ?? hyperFrames.versions.last?.version ?? "Edited"
+            return "HyperFrames \(ver)"
+        case .trimmedCopy:
+            return "Trimmed Copy"
+        }
     }
 
     var assetSummaryBadges: [String] {
@@ -159,7 +223,6 @@ private final class TakeReviewModel: ObservableObject {
     }
 
     func switchTrack(to track: ReviewVideoTrack) {
-        guard track != selectedTrack else { return }
         let targetURL: URL?
         switch track {
         case .composite: targetURL = bundle.compositePreviewURL
@@ -167,13 +230,33 @@ private final class TakeReviewModel: ObservableObject {
         case .camera: targetURL = bundle.cameraVideoURL
         }
         guard let targetURL else { return }
+        selectedTrack = track
+        rawTrackURL = targetURL
+        hyperFrames.selectedVersion = .rawTake
+        deliveryTarget = .rawTake
+        replacePlaybackSource(with: targetURL, resetTrimmedCopy: true)
+    }
+
+    func switchToPlaybackURL(_ url: URL) {
+        if let edited = hyperFrames.activeEditedVersion,
+           URL(fileURLWithPath: edited.renderedMP4Path).standardizedFileURL == url.standardizedFileURL {
+            deliveryTarget = .editedVersion
+        } else {
+            deliveryTarget = .rawTake
+        }
+        replacePlaybackSource(with: url, resetTrimmedCopy: false)
+    }
+
+    private func replacePlaybackSource(with targetURL: URL, resetTrimmedCopy: Bool) {
+        guard source.standardizedFileURL != targetURL.standardizedFileURL else { return }
         player.pause()
         transcriptionRequestID = UUID()
         transcribing = false
-        selectedTrack = track
         source = targetURL
-        editedCopy = nil
-        shareEdited = false
+        if resetTrimmedCopy {
+            editedCopy = nil
+            shareEdited = false
+        }
         player.replaceCurrentItem(with: AVPlayerItem(url: targetURL))
         loadSourceMetadata(for: targetURL)
     }
@@ -229,14 +312,14 @@ private final class TakeReviewModel: ObservableObject {
     func upload() {
         guard !uploadBusy else { return }
         uploadBusy = true; uploadProgress = 0; message = nil; driveLink = nil
+        let uploadURL = resolvedDeliveryURL
         Task { @MainActor in
             do {
-                let uploadURL = shareEdited ? (editedCopy ?? source) : source
                 let link = try await GoogleDrive.shared.upload(url: uploadURL, anyone: anyone) { self.uploadProgress = $0 }
                 NSPasteboard.general.clearContents()
                 guard NSPasteboard.general.setString(link.absoluteString, forType: .string) else { driveLink = link; message = "Uploaded to Drive, but the link could not be copied. Open it in Drive."; uploadBusy = false; return }
                 driveLink = link
-                message = "Link copied. Drive may still be processing the video."
+                message = "Link copied for \(uploadURL.lastPathComponent). Drive may still be processing the video."
             } catch let error as DriveSharingError {
                 driveLink = error.link; message = error.localizedDescription
             } catch { message = "Upload failed: \(error.localizedDescription). Retry to continue with the same Drive file." }
@@ -246,8 +329,12 @@ private final class TakeReviewModel: ObservableObject {
 
     deinit { if let timeObserver { player.removeTimeObserver(timeObserver) } }
 
-    init(bundle: RecordedTakeBundle) {
+    init(
+        bundle: RecordedTakeBundle,
+        hyperFramesController: HyperFramesEditController? = nil
+    ) {
         self.bundle = bundle
+        self.hyperFrames = hyperFramesController ?? HyperFramesEditController(bundle: bundle)
         let initialTrack: ReviewVideoTrack
         if bundle.compositePreviewURL != nil {
             initialTrack = .composite
@@ -263,9 +350,18 @@ private final class TakeReviewModel: ObservableObject {
         case .screen: initialURL = bundle.screenVideoURL ?? bundle.primaryVideoURL
         case .camera: initialURL = bundle.cameraVideoURL ?? bundle.primaryVideoURL
         }
+        self.rawTrackURL = initialURL
         self.source = initialURL
         self.player = AVPlayer(url: initialURL)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in self?.playhead = time.seconds }
+        self.hyperFrames.onSelectPlaybackURL = { [weak self] nextURL in
+            self?.switchToPlaybackURL(nextURL)
+        }
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in
+            let seconds = time.seconds
+            Task { @MainActor [weak self] in
+                self?.playhead = seconds
+            }
+        }
         loadSourceMetadata(for: initialURL)
     }
 
@@ -331,6 +427,8 @@ private final class TakeReviewModel: ObservableObject {
                 switch result {
                 case .success:
                     self.editedCopy = destination
+                    self.shareEdited = true
+                    self.deliveryTarget = .trimmedCopy
                     do {
                         if !captionSnapshot.isEmpty {
                             try TakeCaptions.save(TakeCaptions.trimmed(captionSnapshot, start: trimStart, end: trimEnd), for: destination)
@@ -397,109 +495,125 @@ private struct TakeReviewView: View {
     @ObservedObject var model: TakeReviewModel
     @ObservedObject private var drive = GoogleDrive.shared
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Text(model.playable ? "Saved on this Mac" : "Checking local recording…").font(.headline)
-                Spacer()
-                if model.hasBothVideoTracks {
-                    Picker("Track", selection: Binding(
-                        get: { model.selectedTrack },
-                        set: { model.switchTrack(to: $0) }
-                    )) {
-                        ForEach(model.availableTracks, id: \.self) { track in
-                            Text(track.rawValue).tag(track)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Text(model.playable ? "Saved on this Mac — \(model.activeDisplayLabel)" : "Checking local recording…")
+                        .font(.headline)
+                    Spacer()
+                    if model.hasBothVideoTracks && !model.isViewingEditedVersion {
+                        Picker("Track", selection: Binding(
+                            get: { model.selectedTrack },
+                            set: { model.switchTrack(to: $0) }
+                        )) {
+                            ForEach(model.availableTracks, id: \.self) { track in
+                                Text(track.rawValue).tag(track)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(width: model.availableTracks.count > 2 ? 320 : 240)
+                    }
+                }
+                if model.bundle.hasMultipleAssets || model.bundle.cameraVideoURL != nil {
+                    HStack(spacing: 6) {
+                        ForEach(model.assetSummaryBadges, id: \.self) { badge in
+                            Text(badge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.secondary.opacity(0.16)))
+                        }
+                        Spacer()
+                        if let folder = model.bundle.takeDirectoryURL {
+                            Button("Show Take Folder in Finder") {
+                                NSWorkspace.shared.activateFileViewerSelecting(model.bundle.allAssetURLs)
+                                _ = folder
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+                ZStack(alignment: .bottom) {
+                    TakePlaybackView(player: model.player).frame(minHeight: 240)
+                    if model.captionsEnabled && !model.activeCaption.isEmpty {
+                        Text(model.activeCaption).padding(8).background(.black.opacity(0.8)).foregroundStyle(.white).cornerRadius(6).padding(.bottom, 38).allowsHitTesting(false)
+                    }
+                }
+
+                // In-App HyperFrames AI Video Editing Panel (Runtime Banner, Version Switcher, Presets, Agent Edit)
+                HyperFramesReviewPanelView(
+                    controller: model.hyperFrames,
+                    rawFallbackURL: model.rawTrackURL,
+                    onOpenSettings: { SettingsWindowController.shared.show(tab: .recording) }
+                )
+
+                HStack {
+                    Toggle("CC", isOn: $model.captionsEnabled).toggleStyle(.button)
+                    Text(model.captionStatus).font(.caption).textSelection(.enabled)
+                    Spacer()
+                    Button("Export Captions") { model.exportCaptions() }.disabled(model.captions.isEmpty || model.transcribing)
+                    Button(model.captions.isEmpty ? "Generate Captions" : "Regenerate Captions") { model.transcribe() }
+                        .disabled(model.transcribing || model.duration <= 0)
+                }
+                if !model.captions.isEmpty {
+                    DisclosureGroup("Correct captions") {
+                        ScrollView {
+                            VStack {
+                                ForEach($model.captions) { $cue in
+                                    HStack {
+                                        Text("\(cue.start, specifier: "%.1f")s").font(.caption.monospacedDigit()).frame(width: 55)
+                                        TextField("Caption", text: $cue.text).onChange(of: cue.text) { _, _ in model.saveCaptions() }
+                                        Button("Play") { model.player.seek(to: CMTime(seconds: cue.start, preferredTimescale: 600)); model.player.play() }
+                                    }
+                                }
+                            }
+                        }.frame(maxHeight: 130)
+                    }
+                }
+                HStack {
+                    Text("Start \(model.start, specifier: "%.1f")s")
+                    Slider(value: $model.start, in: 0...max(model.duration, 0.001))
+                }
+                HStack {
+                    Text("End \(model.end, specifier: "%.1f")s")
+                    Slider(value: $model.end, in: 0...max(model.duration, 0.001))
+                }
+                Text("Exports always create a new copy; the raw take is never overwritten.").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("Preview from Start") { model.player.seek(to: CMTime(seconds: model.start, preferredTimescale: 600)); model.player.play() }
+                    Button("Export Trimmed Copy (\(model.activeDisplayLabel))") { model.exportCopy() }.disabled(model.busy || model.duration <= 0)
+                    Button("Reveal \(model.activeDisplayLabel) in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.source]) }
+                    if let copy = model.editedCopy { Button("Review Trimmed Copy") { TakeReviewWindowController.shared.show(url: copy) } }
+                    if model.busy { ProgressView().controlSize(.small) }
+                }
+                Divider()
+                Text("Share & Delivery").font(.headline)
+                if model.availableDeliveryTargets.count > 1 {
+                    Picker("Deliver", selection: $model.deliveryTarget) {
+                        ForEach(model.availableDeliveryTargets) { target in
+                            Text(model.deliveryLabel(for: target)).tag(target)
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: model.availableTracks.count > 2 ? 320 : 240)
+                    .disabled(model.uploadBusy)
+                } else {
+                    Text("Deliver: Raw Take").font(.caption)
                 }
-            }
-            if model.bundle.hasMultipleAssets || model.bundle.cameraVideoURL != nil {
-                HStack(spacing: 6) {
-                    ForEach(model.assetSummaryBadges, id: \.self) { badge in
-                        Text(badge)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.secondary.opacity(0.16)))
-                    }
-                    Spacer()
-                    if let folder = model.bundle.takeDirectoryURL {
-                        Button("Show Take Folder in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting(model.bundle.allAssetURLs)
-                            _ = folder
-                        }
-                        .controlSize(.small)
-                    }
+                Text("Account: \(drive.account ?? "Not connected")  •  File: \(model.resolvedDeliveryURL.lastPathComponent)").font(.caption).textSelection(.enabled)
+                HStack {
+                    Picker("Access", selection: $model.anyone) {
+                        Text("Restricted").tag(false)
+                        Text("Anyone with the link").tag(true)
+                    }.frame(width: 270).disabled(model.uploadBusy)
+                    Button("Upload and Copy Link") { model.upload() }.disabled(model.uploadBusy || drive.transferring || drive.account == nil || model.duration <= 0)
+                    if model.uploadBusy { ProgressView(value: model.uploadProgress).frame(width: 100) }
+                    if let link = model.driveLink { Button("Open in Drive") { NSWorkspace.shared.open(link) } }
                 }
+                if drive.account == nil { Button("Connect Google Drive in Settings") { SettingsWindowController.shared.show(tab: .recording) } }
+                if let message = model.message { Text(message).font(.caption).textSelection(.enabled) }
+                Text("In Drive, open the video → File information → Manage caption tracks → Add new caption tracks. Select the SRT for the video you uploaded.").font(.caption).foregroundStyle(.secondary)
             }
-            ZStack(alignment: .bottom) {
-                TakePlaybackView(player: model.player).frame(minHeight: 220)
-                if model.captionsEnabled && !model.activeCaption.isEmpty {
-                    Text(model.activeCaption).padding(8).background(.black.opacity(0.8)).foregroundStyle(.white).cornerRadius(6).padding(.bottom, 38).allowsHitTesting(false)
-                }
-            }
-            HStack {
-                Toggle("CC", isOn: $model.captionsEnabled).toggleStyle(.button)
-                Text(model.captionStatus).font(.caption).textSelection(.enabled)
-                Spacer()
-                Button("Export Captions") { model.exportCaptions() }.disabled(model.captions.isEmpty || model.transcribing)
-                Button(model.captions.isEmpty ? "Generate Captions" : "Regenerate Captions") { model.transcribe() }
-                    .disabled(model.transcribing || model.duration <= 0)
-            }
-            if !model.captions.isEmpty {
-                DisclosureGroup("Correct captions") {
-                    ScrollView {
-                        VStack {
-                            ForEach($model.captions) { $cue in
-                                HStack {
-                                    Text("\(cue.start, specifier: "%.1f")s").font(.caption.monospacedDigit()).frame(width: 55)
-                                    TextField("Caption", text: $cue.text).onChange(of: cue.text) { _, _ in model.saveCaptions() }
-                                    Button("Play") { model.player.seek(to: CMTime(seconds: cue.start, preferredTimescale: 600)); model.player.play() }
-                                }
-                            }
-                        }
-                    }.frame(maxHeight: 130)
-                }
-            }
-            HStack {
-                Text("Start \(model.start, specifier: "%.1f")s")
-                Slider(value: $model.start, in: 0...max(model.duration, 0.001))
-            }
-            HStack {
-                Text("End \(model.end, specifier: "%.1f")s")
-                Slider(value: $model.end, in: 0...max(model.duration, 0.001))
-            }
-            Text("Check the edited copy and its captions before sharing.").font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button("Edit: Preview from Start") { model.player.seek(to: CMTime(seconds: model.start, preferredTimescale: 600)); model.player.play() }
-                Button("Save Edited Copy") { model.exportCopy() }.disabled(model.busy || model.duration <= 0)
-                Button("Save File: Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.source]) }
-                if let copy = model.editedCopy { Button("Review Edited Copy") { TakeReviewWindowController.shared.show(url: copy) } }
-                if model.busy { ProgressView().controlSize(.small) }
-            }
-            Divider()
-            Text("Share").font(.headline)
-            if model.editedCopy != nil {
-                Picker("Upload", selection: $model.shareEdited) {
-                    Text("Full recording").tag(false)
-                    Text("Edited copy").tag(true)
-                }.pickerStyle(.segmented).disabled(model.uploadBusy)
-            } else { Text("Upload: Full recording").font(.caption) }
-            Text("Account: \(drive.account ?? "Not connected")  •  File: \((model.shareEdited ? model.editedCopy : nil)?.lastPathComponent ?? model.source.lastPathComponent)").font(.caption).textSelection(.enabled)
-            HStack {
-                Picker("Access", selection: $model.anyone) {
-                    Text("Restricted").tag(false)
-                    Text("Anyone with the link").tag(true)
-                }.frame(width: 270).disabled(model.uploadBusy)
-                Button("Upload and Copy Link") { model.upload() }.disabled(model.uploadBusy || drive.transferring || drive.account == nil || model.duration <= 0)
-                if model.uploadBusy { ProgressView(value: model.uploadProgress).frame(width: 100) }
-                if let link = model.driveLink { Button("Open in Drive") { NSWorkspace.shared.open(link) } }
-            }
-            if drive.account == nil { Button("Connect Google Drive in Settings") { SettingsWindowController.shared.show(tab: .recording) } }
-            if let message = model.message { Text(message).font(.caption).textSelection(.enabled) }
-            Text("In Drive, open the video → File information → Manage caption tracks → Add new caption tracks. Select the SRT for the video you uploaded.").font(.caption).foregroundStyle(.secondary)
+            .padding()
         }
-        .padding()
     }
 }
