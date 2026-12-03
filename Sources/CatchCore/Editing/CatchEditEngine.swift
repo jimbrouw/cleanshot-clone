@@ -728,9 +728,12 @@ public final class CatchEditEngine: @unchecked Sendable {
             "--out", outDir.path,
             "--json"
         ])
-        let edlPath = Self.edlFileURL(in: projectDir).path
-        if FileManager.default.fileExists(atPath: edlPath) {
-            args.append(contentsOf: ["--edl", edlPath])
+        let qaEdlPath = Self.compositionDirURL(in: projectDir).appendingPathComponent("qa-edl.json").path
+        let rawEdlPath = Self.edlFileURL(in: projectDir).path
+        if FileManager.default.fileExists(atPath: qaEdlPath) {
+            args.append(contentsOf: ["--edl", qaEdlPath])
+        } else if FileManager.default.fileExists(atPath: rawEdlPath) {
+            args.append(contentsOf: ["--edl", rawEdlPath])
         }
         let placementPath = Self.compositionDirURL(in: projectDir).appendingPathComponent("manifest.json").path
         if FileManager.default.fileExists(atPath: placementPath) {
@@ -739,6 +742,10 @@ public final class CatchEditEngine: @unchecked Sendable {
         let outputWordsPath = Self.outputTranscriptURL(in: projectDir).path
         if FileManager.default.fileExists(atPath: outputWordsPath) {
             args.append(contentsOf: ["--words", outputWordsPath, "--words-are-output"])
+        }
+        let qaSourceWordsPath = Self.compositionDirURL(in: projectDir).appendingPathComponent("qa-source-words.json").path
+        if FileManager.default.fileExists(atPath: qaSourceWordsPath) {
+            args.append(contentsOf: ["--source-words", qaSourceWordsPath])
         }
         if skipSemantic { args.append("--skip-semantic") }
         if skipFrames { args.append("--skip-frames") }
@@ -1161,7 +1168,44 @@ public final class CatchEditEngine: @unchecked Sendable {
         let sbData = try JSONSerialization.data(withJSONObject: storyboard, options: [.prettyPrinted, .sortedKeys])
         try sbData.write(to: compDir.appendingPathComponent("storyboard.json"), options: .atomic)
 
-        // 4. index.html (HyperFrames deterministic composition)
+        // 3b. qa-edl.json (windows schema consumed by tools/video-qa --lane hyperframes)
+        let keptWindows = Self.buildKeptWindows(from: edl, sourceDuration: max(state.sourceDuration, duration))
+        let qaEdlWindows: [[String: Any]] = keptWindows.enumerated().map { idx, win in
+            var dict: [String: Any] = [
+                "id": "w\(idx)",
+                "raw_start": win.rawStart,
+                "raw_end": win.rawEnd,
+                "master_start": win.masterStart,
+                "master_end": win.masterEnd
+            ]
+            if let origin = win.origin {
+                dict["origin"] = origin
+            }
+            return dict
+        }
+        let qaEdlObj: [String: Any] = [
+            "fps": edl.fps > 0 ? edl.fps : state.fps,
+            "windows": qaEdlWindows
+        ]
+        if let qaEdlData = try? JSONSerialization.data(withJSONObject: qaEdlObj, options: [.prettyPrinted, .sortedKeys]) {
+            try qaEdlData.write(to: compDir.appendingPathComponent("qa-edl.json"), options: .atomic)
+        }
+
+        // 3b-ii. qa-source-words.json (flat array of source-time words for tools/video-qa Layer 2)
+        if let sourceDoc = try? loadTranscript(at: Self.sourceTranscriptURL(in: projectDir)),
+           !sourceDoc.words.isEmpty {
+            try? writeJSON(sourceDoc.words, to: compDir.appendingPathComponent("qa-source-words.json"))
+        }
+
+        // 3c. Stage composition-local media (applying EDL cuts via FFmpeg when cuts exist)
+        let stagedMedia = stageCompositionMedia(
+            state: state,
+            edl: edl,
+            windows: keptWindows,
+            compDir: compDir
+        )
+
+        // 4. index.html (HyperFrames v0.10+ deterministic composition)
         let bgCSS: String
         if state.framing.background.type == "gradient", let stops = state.framing.background.gradient, stops.count >= 2 {
             bgCSS = "linear-gradient(135deg, \(stops.joined(separator: ", ")))"
@@ -1169,11 +1213,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             bgCSS = state.framing.background.value
         }
         let shadowCSS = state.framing.shadow ? "0 24px 64px rgba(0,0,0,0.45)" : "none"
-
-        let screenRel = state.streams.screen.map { Self.relativePath(from: compDir, to: URL(fileURLWithPath: $0)) }
-        let cameraRel = state.streams.camera.map { Self.relativePath(from: compDir, to: URL(fileURLWithPath: $0)) }
-        let audioRel = (state.streams.mic ?? state.streams.primary)
-        let audioRelPath = Self.relativePath(from: compDir, to: URL(fileURLWithPath: audioRel))
+        let durStr = String(format: "%.3f", duration)
 
         var overlayHTML = ""
         for callout in state.callouts {
@@ -1181,7 +1221,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             let leftPct = String(format: "%.2f%%", callout.x * 100.0)
             let topPct = String(format: "%.2f%%", callout.y * 100.0)
             overlayHTML += """
-              <div id="\(Self.escapeHTML(callout.id))" class="catch-callout style-\(Self.escapeHTML(callout.style))" data-start="\(callout.start)" data-duration="\(dur)" style="left:\(leftPct);top:\(topPct);--accent:\(Self.escapeHTML(callout.accentColor));">\(Self.escapeHTML(callout.text))</div>\n
+              <div id="\(Self.escapeHTML(callout.id))" class="clip catch-callout style-\(Self.escapeHTML(callout.style))" data-start="\(callout.start)" data-duration="\(dur)" data-track-index="4" style="left:\(leftPct);top:\(topPct);--accent:\(Self.escapeHTML(callout.accentColor));">\(Self.escapeHTML(callout.text))</div>\n
             """
         }
         for mg in state.motionGraphics {
@@ -1196,7 +1236,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                 inner = "\(titleHTML)\(subHTML)"
             }
             overlayHTML += """
-              <section id="\(Self.escapeHTML(mg.id))" class="catch-mg template-\(Self.escapeHTML(mg.template))\(takeoverClass)" data-start="\(mg.start)" data-duration="\(dur)">\(inner)</section>\n
+              <section id="\(Self.escapeHTML(mg.id))" class="clip catch-mg template-\(Self.escapeHTML(mg.template))\(takeoverClass)" data-start="\(mg.start)" data-duration="\(dur)" data-track-index="6">\(inner)</section>\n
             """
         }
 
@@ -1205,9 +1245,17 @@ public final class CatchEditEngine: @unchecked Sendable {
         let wordsJSON = String(decoding: (try? JSONEncoder().encode(outputWords)) ?? Data("[]".utf8), as: UTF8.self)
             .replacingOccurrences(of: "</script>", with: "<\\/script>")
 
-        let screenTag = screenRel.map { "<video id=\"stream-screen\" data-track=\"screen\" src=\"\(Self.escapeHTML($0))\" muted playsinline></video>" } ?? ""
-        let cameraTag = cameraRel.map { "<video id=\"stream-camera\" data-track=\"camera\" src=\"\(Self.escapeHTML($0))\" muted playsinline></video>" } ?? ""
+        let screenTag = stagedMedia.screenRel.map {
+            "<video id=\"stream-screen\" data-track=\"screen\" src=\"\(Self.escapeHTML($0))\" muted playsinline data-start=\"0\" data-duration=\"\(durStr)\" data-track-index=\"1\"></video>"
+        } ?? ""
+        let cameraTag = stagedMedia.cameraRel.map {
+            "<video id=\"stream-camera\" data-track=\"camera\" src=\"\(Self.escapeHTML($0))\" muted playsinline data-start=\"0\" data-duration=\"\(durStr)\" data-track-index=\"2\"></video>"
+        } ?? ""
+        let audioTag = stagedMedia.audioRel.map {
+            "<audio id=\"stream-audio\" src=\"\(Self.escapeHTML($0))\" data-start=\"0\" data-duration=\"\(durStr)\" data-track-index=\"10\" data-volume=\"1\"></audio>"
+        } ?? ""
 
+        let compID = Self.escapeHTML(state.takeID)
         let html = """
         <!doctype html>
         <html lang="en">
@@ -1216,37 +1264,472 @@ public final class CatchEditEngine: @unchecked Sendable {
           <title>\(Self.escapeHTML(state.name))</title>
           <style>
             * { box-sizing: border-box; }
-            html, body { margin: 0; width: \(state.width)px; height: \(state.height)px; overflow: hidden; background: \(bgCSS); font-family: \(state.captions.fontFamily); }
-            #stage { position: relative; width: 100%; height: 100%; padding: \(state.framing.padding)px; display: flex; align-items: center; justify-content: center; }
-            .media-frame { position: relative; width: 100%; height: 100%; border-radius: \(state.framing.cornerRadius)px; overflow: hidden; box-shadow: \(shadowCSS); background: #000; }
+            html, body { margin: 0; padding: 0; width: \(state.width)px; height: \(state.height)px; overflow: hidden; background: \(bgCSS); font-family: \(state.captions.fontFamily); -webkit-font-smoothing: antialiased; }
+            #stage { position: relative; width: \(state.width)px; height: \(state.height)px; padding: \(state.framing.padding)px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+            .media-frame { position: relative; width: 100%; height: 100%; border-radius: \(state.framing.cornerRadius)px; overflow: hidden; box-shadow: \(shadowCSS); background: #05070c; }
+            .media-zoom-layer { position: relative; width: 100%; height: 100%; transform-origin: 50% 50%; will-change: transform; }
             video { width: 100%; height: 100%; object-fit: cover; display: block; }
-            #stream-camera { position: absolute; right: 28px; bottom: 28px; width: 22%; height: auto; aspect-ratio: 16 / 9; border-radius: 18px; border: 3px solid rgba(255,255,255,0.28); box-shadow: 0 12px 32px rgba(0,0,0,0.45); }
-            .catch-callout { position: absolute; transform: translate(-50%, -50%); background: var(--accent, #0D44E8); color: #fff; padding: 10px 18px; border-radius: 999px; font-weight: 700; font-size: 28px; box-shadow: 0 10px 28px rgba(0,0,0,0.35); }
-            .catch-mg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #fff; padding: 48px; }
-            .catch-mg.takeover { background: \(bgCSS); z-index: 20; }
+            #stream-screen { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+            #stream-camera { position: absolute; right: 28px; bottom: 28px; width: 22%; height: auto; aspect-ratio: 16 / 9; border-radius: 18px; border: 3px solid rgba(255,255,255,0.32); box-shadow: 0 12px 32px rgba(0,0,0,0.45); object-fit: cover; z-index: 3; }
+            #stage[data-layout="screen_only"] #stream-camera { opacity: 0; visibility: hidden; }
+            #stage[data-layout="camera_only"] #stream-screen { opacity: 0; visibility: hidden; }
+            #stage[data-layout="camera_only"] #stream-camera { inset: 0; right: auto; bottom: auto; width: 100%; height: 100%; aspect-ratio: auto; border: none; border-radius: 0; box-shadow: none; }
+            #stage[data-layout="split_horizontal"] #stream-screen { width: 66%; left: 0; right: auto; }
+            #stage[data-layout="split_horizontal"] #stream-camera { left: 66%; right: 0; top: 0; bottom: 0; width: 34%; height: 100%; aspect-ratio: auto; border: none; border-left: 3px solid rgba(255,255,255,0.22); border-radius: 0; box-shadow: none; }
+            #stage[data-layout="split_vertical"] #stream-screen { height: 60%; top: 0; bottom: auto; }
+            #stage[data-layout="split_vertical"] #stream-camera { left: 0; right: 0; top: 60%; bottom: 0; width: 100%; height: 40%; aspect-ratio: auto; border: none; border-top: 3px solid rgba(255,255,255,0.22); border-radius: 0; box-shadow: none; }
+            .catch-callout { position: absolute; transform: translate(-50%, -50%); background: var(--accent, #0D44E8); color: #fff; padding: 10px 18px; border-radius: 999px; font-weight: 700; font-size: 28px; box-shadow: 0 10px 28px rgba(0,0,0,0.35); opacity: 0; visibility: hidden; z-index: 12; }
+            .catch-mg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #fff; padding: 48px; opacity: 0; visibility: hidden; z-index: 20; }
+            .catch-mg.takeover { background: \(bgCSS); }
             .catch-mg h1 { font-size: 64px; margin: 0 0 14px; }
             .catch-mg p { font-size: 32px; margin: 0; opacity: 0.85; }
-            #captions { position: absolute; left: 8%; right: 8%; text-align: center; font-size: \(state.captions.fontSize)px; font-weight: 800; color: #fff; text-shadow: 0 3px 14px rgba(0,0,0,0.75); z-index: 15; \(state.captions.position == "top" ? "top: 7%;" : (state.captions.position == "center" ? "top: 50%; transform: translateY(-50%);" : "bottom: 7%;")) }
+            #captions { position: absolute; left: 8%; right: 8%; text-align: center; font-size: \(state.captions.fontSize)px; font-weight: 800; line-height: 1.2; color: #fff; z-index: 15; pointer-events: none; \(state.captions.position == "top" ? "top: 7%;" : (state.captions.position == "center" ? "top: 50%; transform: translateY(-50%);" : "bottom: 7%;")) }
+            .caption-pill { display: inline-block; padding: 10px 20px; border-radius: 14px; background: rgba(6, 10, 20, 0.78); box-shadow: 0 8px 28px rgba(0,0,0,0.45); text-shadow: 0 2px 8px rgba(0,0,0,0.7); }
+            .caption-word { display: inline-block; margin: 0 0.14em; color: rgba(255,255,255,0.88); }
+            .caption-word.active { color: \(Self.escapeHTML(state.captions.highlightColor)); transform: scale(1.04); }
+            .caption-word.spoken { color: #ffffff; }
           </style>
         </head>
         <body>
-          <div id="root" data-composition-id="\(Self.escapeHTML(state.takeID))" data-width="\(state.width)" data-height="\(state.height)" data-fps="\(state.fps)" data-duration="\(duration)">
-            <div id="stage" data-default-layout="\(Self.escapeHTML(state.framing.defaultLayout))">
-              <div class="media-frame">
+          <div id="stage" data-composition-id="\(compID)" data-start="0" data-duration="\(durStr)" data-fps="\(state.fps)" data-width="\(state.width)" data-height="\(state.height)" data-default-layout="\(Self.escapeHTML(state.framing.defaultLayout))" data-layout="\(Self.escapeHTML(state.framing.defaultLayout))">
+            <div class="media-frame">
+              <div class="media-zoom-layer" id="media-zoom-layer">
                 \(screenTag)
                 \(cameraTag)
               </div>
-              <audio id="stream-audio" data-start="0" src="\(Self.escapeHTML(audioRelPath))"></audio>
-              \(overlayHTML)
-              \(state.captions.enabled ? "<div id=\"captions\" data-style=\"\(Self.escapeHTML(state.captions.style))\" data-highlight=\"\(Self.escapeHTML(state.captions.highlightColor))\"></div>" : "")
             </div>
+            \(audioTag)
+            \(overlayHTML)
+            \(state.captions.enabled ? "<div id=\"captions\" data-style=\"\(Self.escapeHTML(state.captions.style))\" data-highlight=\"\(Self.escapeHTML(state.captions.highlightColor))\" data-track-index=\"5\"></div>" : "")
           </div>
           <script id="catch-edit-state" type="application/json">\(stateJSON)</script>
           <script id="catch-words" type="application/json">\(wordsJSON)</script>
+          <script>
+            (function () {
+              var stage = document.getElementById("stage");
+              var zoomLayer = document.getElementById("media-zoom-layer");
+              var captionsEl = document.getElementById("captions");
+              var state = {};
+              var words = [];
+              try { state = JSON.parse(document.getElementById("catch-edit-state").textContent || "{}"); } catch (e) {}
+              try { words = JSON.parse(document.getElementById("catch-words").textContent || "[]"); } catch (e) {}
+
+              var totalDur = parseFloat(stage.getAttribute("data-duration") || "1") || 1;
+              var maxWords = Math.max(1, (state.captions && state.captions.maxWordsPerLine) || 6);
+              var captionLines = [];
+              for (var i = 0; i < words.length; i += maxWords) {
+                var chunk = words.slice(i, i + maxWords);
+                if (!chunk.length) continue;
+                captionLines.push({
+                  start: chunk[0].start,
+                  end: chunk[chunk.length - 1].end,
+                  words: chunk
+                });
+              }
+
+              var timedEls = Array.prototype.slice.call(document.querySelectorAll(".catch-callout, .catch-mg"));
+              var currentTime = 0;
+
+              function easeInOut(u) {
+                var c = Math.max(0, Math.min(1, u));
+                return c < 0.5 ? 2 * c * c : 1 - Math.pow(-2 * c + 2, 2) / 2;
+              }
+
+              function renderAt(t) {
+                currentTime = Math.max(0, Math.min(totalDur, Number.isFinite(t) ? t : 0));
+
+                // 1. Active layout
+                var activeLayout = (state.framing && state.framing.defaultLayout) || "screen_with_pip";
+                var segs = state.layoutSegments || [];
+                for (var s = 0; s < segs.length; s++) {
+                  if (currentTime >= segs[s].start && currentTime <= segs[s].end) {
+                    activeLayout = segs[s].layout;
+                  }
+                }
+                stage.setAttribute("data-layout", activeLayout);
+
+                // 2. Active zoom
+                var zooms = state.zooms || [];
+                var transform = "scale(1)";
+                var origin = "50% 50%";
+                for (var z = 0; z < zooms.length; z++) {
+                  var zm = zooms[z];
+                  if (currentTime >= zm.start && currentTime <= zm.end) {
+                    var easeIn = Math.max(0.05, zm.easeIn || 0.25);
+                    var easeOut = Math.max(0.05, zm.easeOut || 0.25);
+                    var factor = 1;
+                    if (currentTime < zm.start + easeIn) {
+                      factor = easeInOut((currentTime - zm.start) / easeIn);
+                    } else if (currentTime > zm.end - easeOut) {
+                      factor = easeInOut((zm.end - currentTime) / easeOut);
+                    }
+                    var scale = 1 + ((zm.scale || 1.35) - 1) * factor;
+                    origin = ((zm.x || 0.5) * 100).toFixed(2) + "% " + ((zm.y || 0.5) * 100).toFixed(2) + "%";
+                    transform = "scale(" + scale.toFixed(4) + ")";
+                    break;
+                  }
+                }
+                if (zoomLayer) {
+                  zoomLayer.style.transformOrigin = origin;
+                  zoomLayer.style.transform = transform;
+                }
+
+                // 3. Timed callouts & motion graphics
+                for (var k = 0; k < timedEls.length; k++) {
+                  var el = timedEls[k];
+                  var st = parseFloat(el.getAttribute("data-start") || "0");
+                  var du = parseFloat(el.getAttribute("data-duration") || "0");
+                  var visible = currentTime >= st && currentTime <= st + du;
+                  el.style.visibility = visible ? "visible" : "hidden";
+                  el.style.opacity = visible ? "1" : "0";
+                }
+
+                // 4. Karaoke captions
+                if (captionsEl && state.captions && state.captions.enabled) {
+                  var activeLine = null;
+                  for (var c = 0; c < captionLines.length; c++) {
+                    var ln = captionLines[c];
+                    if (currentTime >= ln.start - 0.05 && currentTime <= ln.end + 0.12) {
+                      activeLine = ln;
+                      break;
+                    }
+                  }
+                  if (!activeLine) {
+                    captionsEl.innerHTML = "";
+                  } else {
+                    var isKaraoke = (state.captions.style || "karaoke") === "karaoke";
+                    var html = '<span class="caption-pill">';
+                    for (var w = 0; w < activeLine.words.length; w++) {
+                      var wd = activeLine.words[w];
+                      var cls = "caption-word";
+                      if (isKaraoke) {
+                        if (currentTime >= wd.start && currentTime <= wd.end + 0.04) cls += " active";
+                        else if (currentTime > wd.end) cls += " spoken";
+                      }
+                      var safe = String(wd.word || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                      html += '<span class="' + cls + '">' + safe + "</span>";
+                    }
+                    html += "</span>";
+                    captionsEl.innerHTML = html;
+                  }
+                }
+              }
+
+              var timeline = {
+                pause: function () { return timeline; },
+                paused: function () { return true; },
+                duration: function () { return totalDur; },
+                totalDuration: function () { return totalDur; },
+                time: function (t) { if (arguments.length) { renderAt(t); return timeline; } return currentTime; },
+                seek: function (t) { renderAt(t); return timeline; },
+                getChildren: function () { return []; },
+                globalTime: function (t) { return t || 0; }
+              };
+
+              renderAt(0);
+              window.__timelines = window.__timelines || {};
+              window.__timelines["\(compID)"] = timeline;
+            })();
+          </script>
         </body>
         </html>
         """
         try html.write(to: compDir.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+    }
+
+    // MARK: - Kept EDL Windows & Composition-Local Media Staging
+
+    private struct KeptEDLWindow {
+        let rawStart: Double
+        let rawEnd: Double
+        let masterStart: Double
+        let masterEnd: Double
+        let origin: String?
+    }
+
+    private struct StagedCompositionMedia {
+        let screenRel: String?
+        let cameraRel: String?
+        let audioRel: String?
+    }
+
+    private static func buildKeptWindows(from edl: CatchEDLFile, sourceDuration: Double) -> [KeptEDLWindow] {
+        let total = max(0.1, sourceDuration)
+        let sortedCuts = edl.cuts
+            .map { cut -> (start: Double, end: Double, reason: String) in
+                (max(0, min(total, cut.start)), max(0, min(total, cut.end)), cut.reason ?? "")
+            }
+            .filter { $0.end - $0.start > 0.01 }
+            .sorted { $0.start < $1.start }
+
+        var windows: [KeptEDLWindow] = []
+        var cursor: Double = 0
+        var masterCursor: Double = 0
+        var prevOrigin: String?
+
+        for cut in sortedCuts {
+            let start = max(cursor, cut.start)
+            if start - cursor >= 0.02 {
+                let dur = start - cursor
+                windows.append(KeptEDLWindow(
+                    rawStart: cursor,
+                    rawEnd: start,
+                    masterStart: masterCursor,
+                    masterEnd: masterCursor + dur,
+                    origin: prevOrigin
+                ))
+                masterCursor += dur
+            }
+            cursor = max(cursor, cut.end)
+            prevOrigin = cut.reason.lowercased().contains("silence") ? "silence" : "manual"
+        }
+        if total - cursor >= 0.02 {
+            let dur = total - cursor
+            windows.append(KeptEDLWindow(
+                rawStart: cursor,
+                rawEnd: total,
+                masterStart: masterCursor,
+                masterEnd: masterCursor + dur,
+                origin: prevOrigin
+            ))
+        }
+        if windows.isEmpty {
+            windows.append(KeptEDLWindow(
+                rawStart: 0,
+                rawEnd: total,
+                masterStart: 0,
+                masterEnd: total,
+                origin: nil
+            ))
+        }
+        return windows
+    }
+
+    private func stageCompositionMedia(
+        state: CatchEditProjectState,
+        edl: CatchEDLFile,
+        windows: [KeptEDLWindow],
+        compDir: URL
+    ) -> StagedCompositionMedia {
+        let mediaDir = compDir.appendingPathComponent("media", isDirectory: true)
+        try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+
+        let screenSourcePath = state.streams.screen ?? state.streams.composite ?? state.streams.primary
+        let cameraSourcePath: String? = {
+            guard let cam = state.streams.camera, cam != screenSourcePath else { return nil }
+            return cam
+        }()
+        let micSourcePath = state.streams.mic
+
+        let screenURL = URL(fileURLWithPath: screenSourcePath)
+        let cameraURL = cameraSourcePath.map { URL(fileURLWithPath: $0) }
+        let micURL = micSourcePath.map { URL(fileURLWithPath: $0) }
+
+        let screenExists = FileManager.default.fileExists(atPath: screenURL.path)
+        let cameraExists = cameraURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let micExists = micURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+
+        let screenHasAudio = screenExists && mediaHasTrack(at: screenURL, mediaType: .audio)
+        let hasCuts = !edl.cuts.isEmpty && windows.count > 0 && !(windows.count == 1 && windows[0].rawStart == 0 && abs(windows[0].rawEnd - max(state.sourceDuration, 0.1)) < 0.05)
+
+        let screenDestName = "screen.mp4"
+        let cameraDestName = "camera.mp4"
+        let micDestName = micExists ? (hasCuts ? "audio.m4a" : "audio.\(micURL!.pathExtension.isEmpty ? "wav" : micURL!.pathExtension)") : nil
+
+        let screenDest = mediaDir.appendingPathComponent(screenDestName)
+        let cameraDest = mediaDir.appendingPathComponent(cameraDestName)
+        let micDest = micDestName.map { mediaDir.appendingPathComponent($0) }
+
+        // Signature check so repeated declarative edits don't re-copy or re-encode unchanged media.
+        let sigFile = mediaDir.appendingPathComponent(".media-signature.json")
+        let signature = Self.computeMediaSignature(
+            screenURL: screenExists ? screenURL : nil,
+            cameraURL: cameraExists ? cameraURL : nil,
+            micURL: micExists ? micURL : nil,
+            edl: edl,
+            fps: state.fps
+        )
+        let existingSig = try? String(contentsOf: sigFile, encoding: .utf8)
+        let expectedFilesPresent = (!screenExists || FileManager.default.fileExists(atPath: screenDest.path))
+            && (!cameraExists || FileManager.default.fileExists(atPath: cameraDest.path))
+            && (!micExists || (micDest.map { FileManager.default.fileExists(atPath: $0.path) } ?? false))
+
+        if existingSig != signature || !expectedFilesPresent {
+            let ffmpeg = runtime.resolve(.ffmpeg)
+            let fpsInt = max(1, Int(round(state.fps)))
+
+            if screenExists {
+                stageSingleStream(
+                    source: screenURL,
+                    destination: screenDest,
+                    windows: windows,
+                    hasCuts: hasCuts,
+                    includeVideo: true,
+                    includeAudio: screenHasAudio && !micExists,
+                    fps: fpsInt,
+                    ffmpegPath: ffmpeg.isAvailable ? ffmpeg.path : nil
+                )
+            }
+            if let camSrc = cameraURL, cameraExists {
+                stageSingleStream(
+                    source: camSrc,
+                    destination: cameraDest,
+                    windows: windows,
+                    hasCuts: hasCuts,
+                    includeVideo: true,
+                    includeAudio: false,
+                    fps: fpsInt,
+                    ffmpegPath: ffmpeg.isAvailable ? ffmpeg.path : nil
+                )
+            }
+            if let micSrc = micURL, micExists, let micOut = micDest {
+                stageSingleStream(
+                    source: micSrc,
+                    destination: micOut,
+                    windows: windows,
+                    hasCuts: hasCuts,
+                    includeVideo: false,
+                    includeAudio: true,
+                    fps: fpsInt,
+                    ffmpegPath: ffmpeg.isAvailable ? ffmpeg.path : nil
+                )
+            }
+            try? signature.write(to: sigFile, atomically: true, encoding: .utf8)
+        }
+
+        let screenRel: String? = screenExists ? "media/\(screenDestName)" : state.streams.screen.map { Self.relativePath(from: compDir, to: URL(fileURLWithPath: $0)) }
+        let cameraRel: String? = cameraExists ? "media/\(cameraDestName)" : cameraSourcePath.map { Self.relativePath(from: compDir, to: URL(fileURLWithPath: $0)) }
+        let audioRel: String?
+        if let micName = micDestName, micExists {
+            audioRel = "media/\(micName)"
+        } else if screenHasAudio {
+            audioRel = "media/\(screenDestName)"
+        } else {
+            audioRel = nil
+        }
+
+        return StagedCompositionMedia(screenRel: screenRel, cameraRel: cameraRel, audioRel: audioRel)
+    }
+
+    private func stageSingleStream(
+        source: URL,
+        destination: URL,
+        windows: [KeptEDLWindow],
+        hasCuts: Bool,
+        includeVideo: Bool,
+        includeAudio: Bool,
+        fps: Int,
+        ffmpegPath: String?
+    ) {
+        let isRealMedia = mediaHasTrack(at: source, mediaType: includeVideo ? .video : .audio)
+        if hasCuts, isRealMedia, let ffmpeg = ffmpegPath, !windows.isEmpty {
+            if runFFmpegTrimConcat(
+                ffmpeg: ffmpeg,
+                source: source,
+                destination: destination,
+                windows: windows,
+                includeVideo: includeVideo,
+                includeAudio: includeAudio,
+                fps: fps
+            ) {
+                return
+            }
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try? FileManager.default.copyItem(at: source, to: destination)
+    }
+
+    private func runFFmpegTrimConcat(
+        ffmpeg: String,
+        source: URL,
+        destination: URL,
+        windows: [KeptEDLWindow],
+        includeVideo: Bool,
+        includeAudio: Bool,
+        fps: Int
+    ) -> Bool {
+        var filterParts: [String] = []
+        var concatInputs: [String] = []
+
+        for (i, w) in windows.enumerated() {
+            let s = String(format: "%.6f", w.rawStart)
+            let e = String(format: "%.6f", w.rawEnd)
+            if includeVideo {
+                filterParts.append("[0:v]trim=start=\(s):end=\(e),setpts=PTS-STARTPTS[v\(i)]")
+                concatInputs.append("[v\(i)]")
+            }
+            if includeAudio {
+                filterParts.append("[0:a]atrim=start=\(s):end=\(e),asetpts=PTS-STARTPTS[a\(i)]")
+                concatInputs.append("[a\(i)]")
+            }
+        }
+        let vFlag = includeVideo ? 1 : 0
+        let aFlag = includeAudio ? 1 : 0
+        let outLabels = (includeVideo ? "[outv]" : "") + (includeAudio ? "[outa]" : "")
+        filterParts.append("\(concatInputs.joined())concat=n=\(windows.count):v=\(vFlag):a=\(aFlag)\(outLabels)")
+
+        let tempDest = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).tmp.\(destination.pathExtension)")
+        try? FileManager.default.removeItem(at: tempDest)
+
+        var args = ["-y", "-i", source.path, "-filter_complex", filterParts.joined(separator: ";")]
+        if includeVideo {
+            args.append(contentsOf: [
+                "-map", "[outv]",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-g", String(fps), "-keyint_min", String(fps),
+                "-pix_fmt", "yuv420p"
+            ])
+        } else {
+            args.append("-vn")
+        }
+        if includeAudio {
+            args.append(contentsOf: ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
+        } else {
+            args.append("-an")
+        }
+        args.append(contentsOf: ["-movflags", "+faststart", tempDest.path])
+
+        guard let proc = executor.execute(
+            executable: ffmpeg,
+            arguments: args,
+            workingDirectory: nil,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 180
+        ), proc.exitCode == 0, FileManager.default.fileExists(atPath: tempDest.path) else {
+            try? FileManager.default.removeItem(at: tempDest)
+            return false
+        }
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.moveItem(at: tempDest, to: destination)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: tempDest)
+            return false
+        }
+    }
+
+    private func mediaHasTrack(at url: URL, mediaType: AVMediaType) -> Bool {
+        let asset = AVURLAsset(url: url)
+        return !asset.tracks(withMediaType: mediaType).isEmpty
+    }
+
+    private static func computeMediaSignature(
+        screenURL: URL?,
+        cameraURL: URL?,
+        micURL: URL?,
+        edl: CatchEDLFile,
+        fps: Double
+    ) -> String {
+        func stamp(_ url: URL?) -> String {
+            guard let url else { return "none" }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "\(url.path):\(size):\(Int64(mtime * 1000))"
+        }
+        let cutsSig = edl.cuts.map { String(format: "%.3f-%.3f", $0.start, $0.end) }.joined(separator: ",")
+        return "v2|\(fps)|\(stamp(screenURL))|\(stamp(cameraURL))|\(stamp(micURL))|\(cutsSig)"
     }
 
     // MARK: - Toolkit Bridge Helpers (editor.py & remap-transcript.py)
