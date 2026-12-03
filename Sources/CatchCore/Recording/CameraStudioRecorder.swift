@@ -56,33 +56,40 @@ public enum CameraAspectRatioPreference: String, Codable, CaseIterable, Sendable
 
 public struct RecordedTakeBundle: Codable, Equatable, Sendable {
     public let primaryVideoURL: URL
+    public let compositePreviewURL: URL?
     public let screenVideoURL: URL?
     public let cameraVideoURL: URL?
     public let cameraResolution: String?
     public let microphoneStemURL: URL?
     public let systemAudioStemURL: URL?
     public let takeDirectoryURL: URL?
+    public let captureMetadata: TakeCaptureMetadata?
 
     public init(
         primaryVideoURL: URL,
+        compositePreviewURL: URL? = nil,
         screenVideoURL: URL? = nil,
         cameraVideoURL: URL? = nil,
         cameraResolution: String? = nil,
         microphoneStemURL: URL? = nil,
         systemAudioStemURL: URL? = nil,
-        takeDirectoryURL: URL? = nil
+        takeDirectoryURL: URL? = nil,
+        captureMetadata: TakeCaptureMetadata? = nil
     ) {
         self.primaryVideoURL = primaryVideoURL
+        self.compositePreviewURL = compositePreviewURL
         self.screenVideoURL = screenVideoURL
         self.cameraVideoURL = cameraVideoURL
         self.cameraResolution = cameraResolution
         self.microphoneStemURL = microphoneStemURL
         self.systemAudioStemURL = systemAudioStemURL
         self.takeDirectoryURL = takeDirectoryURL
+        self.captureMetadata = captureMetadata
     }
 
     public var hasMultipleAssets: Bool {
         var count = 0
+        if compositePreviewURL != nil { count += 1 }
         if screenVideoURL != nil { count += 1 }
         if cameraVideoURL != nil { count += 1 }
         if microphoneStemURL != nil { count += 1 }
@@ -92,8 +99,9 @@ public struct RecordedTakeBundle: Codable, Equatable, Sendable {
 
     public var allAssetURLs: [URL] {
         var urls: [URL] = []
-        if let screenVideoURL { urls.append(screenVideoURL) }
-        if let cameraVideoURL, cameraVideoURL != screenVideoURL { urls.append(cameraVideoURL) }
+        if let compositePreviewURL { urls.append(compositePreviewURL) }
+        if let screenVideoURL, !urls.contains(screenVideoURL) { urls.append(screenVideoURL) }
+        if let cameraVideoURL, !urls.contains(cameraVideoURL) { urls.append(cameraVideoURL) }
         if let microphoneStemURL { urls.append(microphoneStemURL) }
         if let systemAudioStemURL { urls.append(systemAudioStemURL) }
         if urls.isEmpty { urls.append(primaryVideoURL) }

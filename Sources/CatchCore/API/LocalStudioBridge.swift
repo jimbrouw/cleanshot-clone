@@ -14,7 +14,7 @@ final class LocalStudioBridge: ObservableObject {
     @Published var error: String?
     var editNotes = ""
     private var takeNotes: (script: String, notes: String)?
-    private var selectedStamp: MediaStamp?
+    private var selectedStamp: TakeMediaStamp?
     private var selectedHandoff: TakeHandoff?
     private var selectionRequest = UUID()
     private var listener: Int32 = -1
@@ -144,68 +144,33 @@ final class LocalStudioBridge: ObservableObject {
         editNotes = ""
     }
     func saveHandoff(for url: URL, bundle: RecordedTakeBundle? = nil) throws {
-        guard let takeNotes else { return }
+        let notes = takeNotes
         self.takeNotes = nil
-        let stamp = try mediaStamp(for: url)
-        let handoff = TakeHandoff(
-            version: 2,
-            mp4: url.lastPathComponent,
-            script: takeNotes.script,
-            edit_notes: takeNotes.notes,
-            media: stamp,
-            screen_mp4: bundle?.screenVideoURL?.lastPathComponent,
-            camera_mp4: bundle?.cameraVideoURL?.lastPathComponent,
-            camera_resolution: bundle?.cameraResolution,
-            mic_wav: bundle?.microphoneStemURL?.lastPathComponent,
-            system_audio_wav: bundle?.systemAudioStemURL?.lastPathComponent
+        let isMultiStream = (bundle?.hasMultipleAssets == true) || (bundle?.cameraVideoURL != nil) || (bundle?.compositePreviewURL != nil)
+        guard notes != nil || isMultiStream else { return }
+        let handoff = try TakeHandoffStore.buildHandoff(
+            for: url,
+            bundle: bundle,
+            script: notes?.script ?? "",
+            editNotes: notes?.notes ?? "",
+            captureMetadata: bundle?.captureMetadata
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let destination = handoffURL(for: url)
-        try encoder.encode(handoff).write(to: destination, options: .atomic)
+        try TakeHandoffStore.write(handoff, for: url)
     }
-    private func handoffURL(for url: URL) -> URL { url.deletingPathExtension().appendingPathExtension("handoff.json") }
-    private struct MediaStamp: Codable, Equatable {
-        let bytes: Int
-        let modified: Date
-        let inode: UInt64
-        let device: UInt64
-    }
-    private struct TakeHandoff: Codable, Equatable {
-        let version: Int
-        let mp4: String
-        let script: String
-        let edit_notes: String
-        let media: MediaStamp
-        let screen_mp4: String?
-        let camera_mp4: String?
-        let camera_resolution: String?
-        let mic_wav: String?
-        let system_audio_wav: String?
-    }
-    private func mediaStamp(for url: URL) throws -> MediaStamp {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard url.isFileURL, url.pathExtension.lowercased() == "mp4",
-              attributes[.type] as? FileAttributeType == .typeRegular,
-              let bytes = attributes[.size] as? Int, bytes > 0,
-              let modified = attributes[.modificationDate] as? Date,
-              let inode = attributes[.systemFileNumber] as? NSNumber,
-              let device = attributes[.systemNumber] as? NSNumber else {
+    private func handoffURL(for url: URL) -> URL { TakeHandoffStore.handoffURL(for: url) }
+    private func mediaStamp(for url: URL) throws -> TakeMediaStamp {
+        do {
+            return try TakeMediaStamp.from(url: url, requireMP4: true)
+        } catch {
             throw BridgeError.message("Select a finished Catch MP4.")
         }
-        return MediaStamp(bytes: bytes, modified: modified, inode: inode.uint64Value, device: device.uint64Value)
     }
     private func readHandoff(for url: URL) throws -> TakeHandoff {
-        let path = handoffURL(for: url)
-        let attrs = try FileManager.default.attributesOfItem(atPath: path.path)
-        guard attrs[.type] as? FileAttributeType == .typeRegular,
-              let size = attrs[.size] as? Int, size <= 262_144,
-              let handoff = try? JSONDecoder().decode(TakeHandoff.self, from: Data(contentsOf: path)),
-              handoff.version == 2, handoff.mp4 == url.lastPathComponent,
-              handoff.media == (try mediaStamp(for: url)) else {
+        do {
+            return try TakeHandoffStore.read(for: url, verifyMediaStamp: true)
+        } catch {
             throw BridgeError.message("Select the original finished Catch take with its matching handoff.")
         }
-        return handoff
     }
 
     private func acceptLoop(fd: Int32, generation: Int) {

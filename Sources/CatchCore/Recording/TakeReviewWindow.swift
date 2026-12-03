@@ -40,18 +40,42 @@ public final class TakeReviewWindowController {
             base = String(stem.dropLast("-screen".count))
         } else if stem.hasSuffix("-camera") {
             base = String(stem.dropLast("-camera".count))
+        } else if stem.hasSuffix("-composite") {
+            base = String(stem.dropLast("-composite".count))
         } else {
             base = nil
         }
 
+        let handoff = try? TakeHandoffStore.read(for: url, verifyMediaStamp: false)
+
         guard let base else {
-            return RecordedTakeBundle(primaryVideoURL: url)
+            let compositeFromHandoff = handoff?.composite_mp4.map { folder.appendingPathComponent($0) }
+                .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            let screenFromHandoff = handoff?.screen_mp4.map { folder.appendingPathComponent($0) }
+                .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            let cameraFromHandoff = handoff?.camera_mp4.map { folder.appendingPathComponent($0) }
+                .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            let micFromHandoff = handoff?.mic_wav.map { folder.appendingPathComponent($0) }
+                .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            let sysFromHandoff = handoff?.system_audio_wav.map { folder.appendingPathComponent($0) }
+                .flatMap { fm.fileExists(atPath: $0.path) ? $0 : nil }
+            return RecordedTakeBundle(
+                primaryVideoURL: url,
+                compositePreviewURL: compositeFromHandoff,
+                screenVideoURL: screenFromHandoff,
+                cameraVideoURL: cameraFromHandoff,
+                cameraResolution: handoff?.camera_resolution,
+                microphoneStemURL: micFromHandoff,
+                systemAudioStemURL: sysFromHandoff
+            )
         }
+        let compositeCandidate = folder.appendingPathComponent("\(base)-composite.mp4")
         let screenCandidate = folder.appendingPathComponent("\(base)-screen.mp4")
         let cameraCandidate = folder.appendingPathComponent("\(base)-camera.mp4")
         let micCandidate = folder.appendingPathComponent("\(base)-mic.wav")
         let sysCandidate = folder.appendingPathComponent("\(base)-system-audio.wav")
 
+        let compositeURL = fm.fileExists(atPath: compositeCandidate.path) ? compositeCandidate : nil
         let screenURL = fm.fileExists(atPath: screenCandidate.path) ? screenCandidate : nil
         let cameraURL = fm.fileExists(atPath: cameraCandidate.path) ? cameraCandidate : nil
         let micURL = fm.fileExists(atPath: micCandidate.path) ? micCandidate : nil
@@ -60,9 +84,10 @@ public final class TakeReviewWindowController {
 
         return RecordedTakeBundle(
             primaryVideoURL: url,
+            compositePreviewURL: compositeURL,
             screenVideoURL: screenURL,
             cameraVideoURL: cameraURL,
-            cameraResolution: nil,
+            cameraResolution: handoff?.camera_resolution,
             microphoneStemURL: micURL,
             systemAudioStemURL: sysURL,
             takeDirectoryURL: isTakeFolder ? folder : nil
@@ -71,6 +96,7 @@ public final class TakeReviewWindowController {
 }
 
 private enum ReviewVideoTrack: String, CaseIterable {
+    case composite = "Composite"
     case screen = "Screen"
     case camera = "Camera (Full-Res)"
 }
@@ -100,12 +126,21 @@ private final class TakeReviewModel: ObservableObject {
     private var timeObserver: Any?
     private var transcriptionRequestID = UUID()
 
+    var availableTracks: [ReviewVideoTrack] {
+        var tracks: [ReviewVideoTrack] = []
+        if bundle.compositePreviewURL != nil { tracks.append(.composite) }
+        if bundle.screenVideoURL != nil { tracks.append(.screen) }
+        if bundle.cameraVideoURL != nil { tracks.append(.camera) }
+        return tracks
+    }
+
     var hasBothVideoTracks: Bool {
-        bundle.screenVideoURL != nil && bundle.cameraVideoURL != nil
+        availableTracks.count > 1
     }
 
     var assetSummaryBadges: [String] {
         var badges: [String] = []
+        if bundle.compositePreviewURL != nil { badges.append("Composite Preview") }
         if bundle.screenVideoURL != nil { badges.append("Screen MP4") }
         if bundle.cameraVideoURL != nil {
             if let res = bundle.cameraResolution {
@@ -127,6 +162,7 @@ private final class TakeReviewModel: ObservableObject {
         guard track != selectedTrack else { return }
         let targetURL: URL?
         switch track {
+        case .composite: targetURL = bundle.compositePreviewURL
         case .screen: targetURL = bundle.screenVideoURL
         case .camera: targetURL = bundle.cameraVideoURL
         }
@@ -171,8 +207,12 @@ private final class TakeReviewModel: ObservableObject {
     }
 
     func saveCaptions() {
-        do { try TakeCaptions.save(captions, for: source) }
-        catch { captionStatus = "Could not save caption edits: \(error.localizedDescription)" }
+        do {
+            try TakeCaptions.save(captions, for: source)
+            TakeHandoffStore.updateCaptionsSidecarIfPresent(for: bundle.primaryVideoURL, cueCount: captions.count)
+        } catch {
+            captionStatus = "Could not save caption edits: \(error.localizedDescription)"
+        }
     }
 
     func exportCaptions() {
@@ -208,9 +248,21 @@ private final class TakeReviewModel: ObservableObject {
 
     init(bundle: RecordedTakeBundle) {
         self.bundle = bundle
-        let initialTrack: ReviewVideoTrack = (bundle.screenVideoURL == nil && bundle.cameraVideoURL != nil) ? .camera : .screen
+        let initialTrack: ReviewVideoTrack
+        if bundle.compositePreviewURL != nil {
+            initialTrack = .composite
+        } else if bundle.screenVideoURL == nil && bundle.cameraVideoURL != nil {
+            initialTrack = .camera
+        } else {
+            initialTrack = .screen
+        }
         self.selectedTrack = initialTrack
-        let initialURL = (initialTrack == .camera ? bundle.cameraVideoURL : bundle.screenVideoURL) ?? bundle.primaryVideoURL
+        let initialURL: URL
+        switch initialTrack {
+        case .composite: initialURL = bundle.compositePreviewURL ?? bundle.primaryVideoURL
+        case .screen: initialURL = bundle.screenVideoURL ?? bundle.primaryVideoURL
+        case .camera: initialURL = bundle.cameraVideoURL ?? bundle.primaryVideoURL
+        }
         self.source = initialURL
         self.player = AVPlayer(url: initialURL)
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in self?.playhead = time.seconds }
@@ -354,11 +406,12 @@ private struct TakeReviewView: View {
                         get: { model.selectedTrack },
                         set: { model.switchTrack(to: $0) }
                     )) {
-                        Text("Screen").tag(ReviewVideoTrack.screen)
-                        Text("Camera (Full-Res)").tag(ReviewVideoTrack.camera)
+                        ForEach(model.availableTracks, id: \.self) { track in
+                            Text(track.rawValue).tag(track)
+                        }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 240)
+                    .frame(width: model.availableTracks.count > 2 ? 320 : 240)
                 }
             }
             if model.bundle.hasMultipleAssets || model.bundle.cameraVideoURL != nil {

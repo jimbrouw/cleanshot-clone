@@ -1617,6 +1617,23 @@ public final class CameraBubbleController: ObservableObject, @unchecked Sendable
     fileprivate var activeSession: AVCaptureSession? {
         previewSession
     }
+
+    func normalizedBubbleRect(on screen: NSScreen) -> TakeRectMetadata? {
+        guard let frame = panel?.frame, screen.frame.width > 0, screen.frame.height > 0 else {
+            return nil
+        }
+        let relX = (frame.minX - screen.frame.minX) / screen.frame.width
+        // Convert AppKit bottom-left origin to standard video top-left origin
+        let relY = (screen.frame.maxY - frame.maxY) / screen.frame.height
+        let relW = frame.width / screen.frame.width
+        let relH = frame.height / screen.frame.height
+        return TakeRectMetadata(
+            x: max(0, min(1, Double(relX))),
+            y: max(0, min(1, Double(relY))),
+            width: max(0.05, min(1, Double(relW))),
+            height: max(0.05, min(1, Double(relH)))
+        )
+    }
 }
 
 private final class CameraRecordingTapDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -1952,10 +1969,31 @@ public struct TakeOutputPlan: Equatable, Sendable {
     public let baseName: String
     public let takeDirectoryURL: URL?
     public let primaryVideoURL: URL
+    public let compositePreviewURL: URL?
     public let screenVideoURL: URL?
     public let cameraVideoURL: URL?
     public let microphoneStemURL: URL?
     public let systemAudioStemURL: URL?
+
+    public init(
+        baseName: String,
+        takeDirectoryURL: URL?,
+        primaryVideoURL: URL,
+        compositePreviewURL: URL? = nil,
+        screenVideoURL: URL?,
+        cameraVideoURL: URL?,
+        microphoneStemURL: URL?,
+        systemAudioStemURL: URL?
+    ) {
+        self.baseName = baseName
+        self.takeDirectoryURL = takeDirectoryURL
+        self.primaryVideoURL = primaryVideoURL
+        self.compositePreviewURL = compositePreviewURL
+        self.screenVideoURL = screenVideoURL
+        self.cameraVideoURL = cameraVideoURL
+        self.microphoneStemURL = microphoneStemURL
+        self.systemAudioStemURL = systemAudioStemURL
+    }
 
     public var recordsScreen: Bool { screenVideoURL != nil }
     public var recordsCamera: Bool { cameraVideoURL != nil }
@@ -2074,6 +2112,14 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
     private var activeTakePlan: TakeOutputPlan?
     private var activeOutputURL: URL?
     private var activeCameraResolution: String?
+    private var activeCameraDimensions: CGSize?
+    private var activeDisplayScale: Double = 2.0
+    private var activeCaptureRect: CGRect?
+    private var activeTakeID: String = UUID().uuidString
+    private var activeSharedStartPTS: CMTime?
+    private var activeCameraBubbleShape: String?
+    private var activeCameraBubbleNormalizedRect: TakeRectMetadata?
+    private var activeCameraMirroredInPreview: Bool?
     private var activeCameraSessionRunning = false
     private var sessionStarted = false
     private var recordedDimensions: CGSize = CGSize(width: 1280, height: 720)
@@ -2169,6 +2215,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
             let folder = rootDirectory.appendingPathComponent(baseName, isDirectory: true)
             let screenURL = recordsScreen ? folder.appendingPathComponent("\(baseName)-screen.mp4") : nil
             let cameraURL = recordsCamera ? folder.appendingPathComponent("\(baseName)-camera.mp4") : nil
+            let compositeURL = (recordsScreen && recordsCamera) ? folder.appendingPathComponent("\(baseName)-composite.mp4") : nil
             let micStemURL = wantsMicStem ? folder.appendingPathComponent("\(baseName)-mic.wav") : nil
             let sysStemURL = wantsSystemStem ? folder.appendingPathComponent("\(baseName)-system-audio.wav") : nil
             let primary = screenURL ?? cameraURL ?? folder.appendingPathComponent("\(baseName).mp4")
@@ -2176,6 +2223,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
                 baseName: baseName,
                 takeDirectoryURL: folder,
                 primaryVideoURL: primary,
+                compositePreviewURL: compositeURL,
                 screenVideoURL: screenURL,
                 cameraVideoURL: cameraURL,
                 microphoneStemURL: micStemURL,
@@ -2187,6 +2235,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
                 baseName: baseName,
                 takeDirectoryURL: nil,
                 primaryVideoURL: cameraURL,
+                compositePreviewURL: nil,
                 screenVideoURL: nil,
                 cameraVideoURL: cameraURL,
                 microphoneStemURL: nil,
@@ -2198,6 +2247,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
                 baseName: baseName,
                 takeDirectoryURL: nil,
                 primaryVideoURL: screenURL,
+                compositePreviewURL: nil,
                 screenVideoURL: screenURL,
                 cameraVideoURL: nil,
                 microphoneStemURL: nil,
@@ -2387,7 +2437,23 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
         elapsedSeconds = 0
         accumulatedElapsed = 0
         syntheticTake = headlessSynthetic
-        if !headlessSynthetic { LocalStudioBridge.shared.snapshotForTake() }
+        activeTakeID = UUID().uuidString
+        activeSharedStartPTS = nil
+        activeCameraDimensions = nil
+        activeCaptureRect = selectedRect
+        if !headlessSynthetic {
+            let screen = CaptureEngine.shared.resolveScreen(displayIndex: nil)
+            activeDisplayScale = Double(max(1.0, screen.backingScaleFactor))
+            activeCameraBubbleShape = CameraBubbleController.shared.shape.rawValue
+            activeCameraBubbleNormalizedRect = CameraBubbleController.shared.normalizedBubbleRect(on: screen)
+            activeCameraMirroredInPreview = CameraBubbleController.shared.isMirrored
+            LocalStudioBridge.shared.snapshotForTake()
+        } else {
+            activeDisplayScale = 1.0
+            activeCameraBubbleShape = nil
+            activeCameraBubbleNormalizedRect = nil
+            activeCameraMirroredInPreview = nil
+        }
 
         let dir = outputDirectory ?? HistoryStore.shared.rootDirectory.appendingPathComponent("Recordings", isDirectory: true)
         let fileName = FileNameFormatter.format(pattern: SettingsStore.shared.fileNameFormat)
@@ -2622,6 +2688,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
                 self.activeSessionClock = CMClockGetHostTimeClock()
                 self.recordedDimensions = feed.dimensions
                 self.activeCameraResolution = "\(camWriter.width)×\(camWriter.height)"
+                self.activeCameraDimensions = CGSize(width: camWriter.width, height: camWriter.height)
                 return true
             }
             guard configured else {
@@ -2751,6 +2818,21 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
         let plan = activeTakePlan
         let outputURL = activeOutputURL
         let cameraResLabel = activeCameraResolution
+        let cameraDims = activeCameraDimensions
+        let displayScale = activeDisplayScale
+        let captureRectSnapshot = activeCaptureRect
+        let takeID = activeTakeID
+        let captureModeSnapshot = captureMode.rawValue
+        let cameraModeSnapshot = cameraRecordingMode.rawValue
+        let cameraAspectSnapshot = cameraAspectRatio.rawValue
+        let bubbleShapeSnapshot = activeCameraBubbleShape
+        let bubbleRectSnapshot = activeCameraBubbleNormalizedRect
+        let bubbleMirroredSnapshot = activeCameraMirroredInPreview
+        let timingSnapshot: (sharedStart: Double?, removedPause: Double) = writerQueue.sync {
+            let shared: Double? = activeSharedStartPTS.flatMap { ($0.isValid && $0.isNumeric) ? $0.seconds : nil }
+            let paused: Double = (removedPauseDuration.isValid && removedPauseDuration.isNumeric) ? max(0, removedPauseDuration.seconds) : 0
+            return (shared, paused)
+        }
         let fps = max(15, SettingsStore.shared.recordingFrameRate)
         let size = recordedDimensions
 
@@ -2813,16 +2895,66 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
                 }
             }
 
+            var finalCompositeURL: URL? = nil
+            if let screenURL = finalScreenURL,
+               let cameraURL = finalCameraURL,
+               let compositeTarget = plan?.compositePreviewURL {
+                let config = TakeCompositePreviewBuilder.Configuration(
+                    cameraNormalizedRect: bubbleRectSnapshot ?? TakeRectMetadata(x: 0.03, y: 0.70, width: 0.22, height: 0.26),
+                    frameRate: Int32(min(30, max(15, fps)))
+                )
+                finalCompositeURL = try? await TakeCompositePreviewBuilder.buildCompositePreview(
+                    screenURL: screenURL,
+                    cameraURL: cameraURL,
+                    outputURL: compositeTarget,
+                    configuration: config
+                )
+            }
+
             let bundle: RecordedTakeBundle?
             if let primaryURL {
+                var streamOffsets: [String: Double] = [:]
+                if finalScreenURL != nil { streamOffsets["screen"] = 0.0 }
+                if finalCameraURL != nil { streamOffsets["camera"] = 0.0 }
+                if finalize.micStemURL != nil { streamOffsets["mic"] = 0.0 }
+                if finalize.systemStemURL != nil { streamOffsets["system_audio"] = 0.0 }
+                if finalCompositeURL != nil { streamOffsets["composite"] = 0.0 }
+
+                let captureMetadata = TakeCaptureMetadata(
+                    takeID: takeID,
+                    recordedAt: Date(),
+                    captureMode: captureModeSnapshot,
+                    cameraMode: cameraModeSnapshot,
+                    timing: TakeTimingMetadata(
+                        clock_domain: "CMClockGetHostTimeClock",
+                        shared_start_pts_seconds: timingSnapshot.sharedStart,
+                        duration_seconds: nil,
+                        removed_pause_seconds: timingSnapshot.removedPause,
+                        stream_offsets_seconds: streamOffsets
+                    ),
+                    geometry: TakeGeometryMetadata(
+                        display_width: finalScreenURL != nil ? Int(size.width.rounded()) : nil,
+                        display_height: finalScreenURL != nil ? Int(size.height.rounded()) : nil,
+                        backing_scale_factor: displayScale,
+                        capture_rect: captureRectSnapshot.map(TakeRectMetadata.init(cgRect:)),
+                        camera_width: cameraDims.map { Int($0.width.rounded()) },
+                        camera_height: cameraDims.map { Int($0.height.rounded()) },
+                        camera_aspect_ratio: cameraAspectSnapshot,
+                        camera_bubble_shape: bubbleShapeSnapshot,
+                        camera_bubble_normalized_rect: bubbleRectSnapshot,
+                        camera_mirrored_in_preview: bubbleMirroredSnapshot
+                    )
+                )
                 bundle = RecordedTakeBundle(
                     primaryVideoURL: primaryURL,
+                    compositePreviewURL: finalCompositeURL,
                     screenVideoURL: finalScreenURL,
                     cameraVideoURL: finalCameraURL,
                     cameraResolution: finalCameraURL != nil ? cameraResLabel : nil,
                     microphoneStemURL: finalize.micStemURL,
                     systemAudioStemURL: finalize.systemStemURL,
-                    takeDirectoryURL: plan?.takeDirectoryURL
+                    takeDirectoryURL: plan?.takeDirectoryURL,
+                    captureMetadata: captureMetadata
                 )
             } else {
                 bundle = nil
@@ -2973,6 +3105,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
                     }
                     self.cameraWriter = camWriter
                     self.activeCameraResolution = "\(camWriter.width)×\(camWriter.height)"
+                    self.activeCameraDimensions = CGSize(width: camWriter.width, height: camWriter.height)
                 }
                 if let micStemURL, microphoneID != nil {
                     self.micStemWriter = AudioStemWriter(outputURL: micStemURL, channelCount: 1)
@@ -3319,6 +3452,7 @@ public final class ScreenRecordingStudio: NSObject, ObservableObject, @unchecked
         }
         _ = micStemWriter?.startSession(at: startPTS)
         _ = systemAudioStemWriter?.startSession(at: startPTS)
+        activeSharedStartPTS = startPTS
         sessionStarted = true
 
         if let initialScreen = resolution.initialScreen {
