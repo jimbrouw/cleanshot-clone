@@ -187,6 +187,7 @@ public final class SettingsStore: ObservableObject {
     @Published public var recordingExportAudioStems: Bool { didSet { save("recordingExportAudioStems", recordingExportAudioStems) } }
     @Published public var recordingMicrophoneID: String? { didSet { save("recordingMicrophoneID", recordingMicrophoneID) } }
     @Published public var recordingGifFrameRate: Int { didSet { save("recordingGifFrameRate", recordingGifFrameRate) } }
+    @Published public var videoEditingRuntimeOverrides: VideoEditingRuntimeOverrides { didSet { saveCodable("videoEditingRuntimeOverrides", videoEditingRuntimeOverrides) } }
 
     // MARK: - Annotate
     @Published public var inverseArrowDirection: Bool { didSet { save("inverseArrowDirection", inverseArrowDirection) } }
@@ -287,6 +288,7 @@ public final class SettingsStore: ObservableObject {
         self.recordingExportAudioStems = defaults.object(forKey: keyPrefix + "recordingExportAudioStems") as? Bool ?? false
         self.recordingMicrophoneID = defaults.string(forKey: keyPrefix + "recordingMicrophoneID")
         self.recordingGifFrameRate = defaults.object(forKey: keyPrefix + "recordingGifFrameRate") as? Int ?? 15
+        self.videoEditingRuntimeOverrides = Self.loadCodable(defaults, key: keyPrefix + "videoEditingRuntimeOverrides") ?? VideoEditingRuntimeOverrides()
 
         self.inverseArrowDirection = defaults.object(forKey: keyPrefix + "inverseArrowDirection") as? Bool ?? false
         self.smoothDrawing = defaults.object(forKey: keyPrefix + "smoothDrawing") as? Bool ?? true

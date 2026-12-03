@@ -273,6 +273,9 @@ public struct SettingsWindowView: View {
                 if let message = drive.message { Text(message).font(.caption).textSelection(.enabled) }
             }
             StudioBridgeSettingsView()
+            settingsSectionCard(title: "AI Video Editing Runtime", icon: "wand.and.stars") {
+                VideoEditingRuntimeSettingsView()
+            }
 
             settingsSectionCard(title: "Catch Studio (Camera, Teleprompter & Podcast ISO)", icon: "video.badge.waveform") {
                 Text("Record your screen with a floating Loom camera bubble, capture a separate full-resolution 4K HEVC camera ISO with clean screen, or switch to Camera mode for scripted podcasting with synchronized WAV audio stems.")
