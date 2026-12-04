@@ -7,6 +7,9 @@ DerivedData/
 *.xcodeproj
 *.xcworkspace
 
+# Local private specs / working notes (never commit)
+catch-all-files/
+
 # Video editing toolkit & HyperFrames local runtime state / caches / renders
 .env
 .env.*
