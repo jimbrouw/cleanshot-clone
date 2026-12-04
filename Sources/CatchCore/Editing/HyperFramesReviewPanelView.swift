@@ -4,16 +4,29 @@ import SwiftUI
 struct HyperFramesReviewPanelView: View {
     @ObservedObject var controller: HyperFramesEditController
     let rawFallbackURL: URL
+    let currentPlayhead: Double
+    let fps: Double
+    let trimStart: Double
+    let trimEnd: Double
+    let onSeekToTime: (Double) -> Void
     let onOpenSettings: () -> Void
 
     @State private var showDiagnostics = false
     @State private var showLogs = false
+    @State private var selectedFrameAction: HyperFramesFrameActionKind = .comment
+    @State private var frameActionText: String = ""
+    @State private var brandKits: [BrandKit] = []
+    @State private var selectedBrandKitSlug: String = ""
+    @State private var showingPodcastClipsSheet = false
+    @State private var podcastClipsModel: PodcastClipsSheetModel?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerRow
             runtimeStatusBanner
             versionSwitcherRow
+            brandKitAndClipsRow
+            frameActionSection
             presetsSection
             agentEditSection
             jobStatusSection
@@ -32,6 +45,12 @@ struct HyperFramesReviewPanelView: View {
                 controller.refreshDoctor()
             }
             controller.reloadVersions()
+            refreshBrandKits()
+        }
+        .sheet(isPresented: $showingPodcastClipsSheet) {
+            if let sheetModel = podcastClipsModel {
+                PodcastClipsSheetView(model: sheetModel)
+            }
         }
     }
 
@@ -204,6 +223,178 @@ struct HyperFramesReviewPanelView: View {
             )
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Frame-Accurate Comments & HyperFrames Actions
+
+    private var frameActionSection: some View {
+        let safeFPS = max(1.0, fps.isFinite ? fps : 30.0)
+        let safePlayhead = max(0.0, currentPlayhead.isFinite ? currentPlayhead : 0.0)
+        let currentFrame = Int((safePlayhead * safeFPS).rounded())
+        let tc = HyperFramesFrameMarker.formatTimecode(safePlayhead)
+        let rangeLabel = "\(HyperFramesFrameMarker.formatTimecode(trimStart))–\(HyperFramesFrameMarker.formatTimecode(trimEnd))"
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label(
+                    selectedFrameAction == .cutRange
+                        ? "Action on Range (\(rangeLabel))"
+                        : "At Current Frame (\(tc) · f\(currentFrame))",
+                    systemImage: "pin.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                Spacer()
+                if !controller.frameMarkers.isEmpty {
+                    Text("\(controller.frameMarkers.count) marker\(controller.frameMarkers.count == 1 ? "" : "s")")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Picker("Action", selection: $selectedFrameAction) {
+                    ForEach(HyperFramesFrameActionKind.allCases) { kind in
+                        Label(kind.title, systemImage: kind.symbol).tag(kind)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 155)
+                .controlSize(.small)
+                .disabled(controller.jobState.isRunning)
+
+                TextField(selectedFrameAction.placeholder, text: $frameActionText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .disabled(controller.jobState.isRunning)
+                    .onSubmit {
+                        submitFrameAction()
+                    }
+
+                Button("Add at Frame") {
+                    submitFrameAction()
+                }
+                .controlSize(.small)
+                .disabled(
+                    controller.jobState.isRunning
+                        || (selectedFrameAction == .comment && frameActionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                )
+            }
+
+            if !controller.frameMarkers.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(controller.frameMarkers) { marker in
+                            HStack(spacing: 5) {
+                                Button {
+                                    onSeekToTime(marker.timeSeconds)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: marker.kind.symbol)
+                                            .font(.caption2)
+                                        Text(marker.badgeLabel)
+                                            .font(.caption2.monospacedDigit().weight(.semibold))
+                                        Text(marker.text)
+                                            .font(.caption2)
+                                            .lineLimit(1)
+                                            .frame(maxWidth: 160, alignment: .leading)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help("Jump video to \(marker.badgeLabel)")
+
+                                Button {
+                                    controller.removeFrameMarker(marker.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove marker")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.12))
+                                    .overlay(
+                                        Capsule().strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+                                    )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func submitFrameAction() {
+        let targetStart = selectedFrameAction == .cutRange ? trimStart : currentPlayhead
+        let targetEnd: Double? = selectedFrameAction == .cutRange ? trimEnd : nil
+        let text = frameActionText
+        frameActionText = ""
+        controller.addFrameAction(
+            kind: selectedFrameAction,
+            at: targetStart,
+            endTime: targetEnd,
+            fps: fps,
+            text: text
+        )
+    }
+
+    // MARK: - Brand Kit & Podcast -> 9:16 Clips
+
+    private var brandKitAndClipsRow: some View {
+        HStack(spacing: 8) {
+            Text("Brand Kit")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            Picker("Brand Kit", selection: $selectedBrandKitSlug) {
+                ForEach(brandKits) { kit in
+                    Text(kit.name).tag(kit.slug)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(maxWidth: 190)
+
+            Button("Preview Brand Kit") {
+                if let kit = brandKits.first(where: { $0.slug == selectedBrandKitSlug }),
+                   let url = try? BrandKitStore.shared.writeOnePagePreview(for: kit) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            .controlSize(.small)
+            .disabled(selectedBrandKitSlug.isEmpty)
+
+            Spacer()
+
+            Button {
+                let model = PodcastClipsSheetModel(
+                    primaryVideoURL: controller.bundle.primaryVideoURL,
+                    editEngine: controller.engine,
+                    brandKitStore: .shared,
+                    initialBrandKitSlug: selectedBrandKitSlug.isEmpty ? nil : selectedBrandKitSlug
+                )
+                podcastClipsModel = model
+                showingPodcastClipsSheet = true
+            } label: {
+                Label("Podcast → 9:16 Clips", systemImage: "film.stack")
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .disabled(controller.jobState.isRunning)
+        }
+    }
+
+    private func refreshBrandKits() {
+        let kits = BrandKitStore.shared.listKits(seedStarterIfEmpty: true)
+        brandKits = kits
+        if selectedBrandKitSlug.isEmpty || !kits.contains(where: { $0.slug == selectedBrandKitSlug }) {
+            selectedBrandKitSlug = kits.first?.slug ?? ""
+        }
     }
 
     // MARK: - Quick Deterministic Presets

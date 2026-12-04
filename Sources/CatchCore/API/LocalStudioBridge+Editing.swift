@@ -80,6 +80,41 @@ extension LocalStudioBridge {
                 try self.handleQATake(request)
             }
 
+        case "import_media":
+            runEditingAsync(completion: completion) {
+                try self.handleImportMedia(request)
+            }
+
+        case "list_brand_kits":
+            runEditingAsync(completion: completion) {
+                self.handleListBrandKits(request)
+            }
+
+        case "save_brand_kit":
+            runEditingAsync(completion: completion) {
+                try self.handleSaveBrandKit(request)
+            }
+
+        case "score_episode_moments":
+            runEditingAsync(completion: completion) {
+                try self.handleScoreEpisodeMoments(request)
+            }
+
+        case "update_clip_plan":
+            runEditingAsync(completion: completion) {
+                try self.handleUpdateClipPlan(request)
+            }
+
+        case "render_clip_batch":
+            runEditingAsync(completion: completion) {
+                try self.handleRenderClipBatch(request)
+            }
+
+        case "export_clip_deliverables":
+            runEditingAsync(completion: completion) {
+                try self.handleExportClipDeliverables(request)
+            }
+
         default:
             completion(["error": "Unknown editing action: \(action)"])
         }
@@ -93,6 +128,10 @@ extension LocalStudioBridge {
             let result: [String: Any]
             do {
                 result = try work()
+            } catch BrandKitError.missingBrandKit(let payload) {
+                var errDict = payload.jsonDictionary()
+                errDict["error"] = payload.message
+                result = errDict
             } catch {
                 result = ["error": error.localizedDescription]
             }
@@ -491,12 +530,14 @@ extension LocalStudioBridge {
         let engine = (request["engine"] as? String) ?? "auto"
         let language = (request["language"] as? String) ?? "en"
         let force = (request["force"] as? Bool) ?? false
+        let transcriptPath = request["transcript_path"] as? String
 
         let result = try editEngine.transcribeTake(
             projectDir: projectDir,
             engine: engine,
             language: language,
-            force: force
+            force: force,
+            externalTranscriptPath: transcriptPath
         )
         return [
             "ok": true,
@@ -617,9 +658,10 @@ extension LocalStudioBridge {
             shadow: request["shadow"] as? Bool,
             aspectRatio: request["aspect_ratio"] as? String,
             defaultLayout: request["default_layout"] as? String,
+            cropMode: request["crop_mode"] as? String,
             segments: segments
         )
-        return [
+        var out: [String: Any] = [
             "ok": true,
             "project_dir": projectDir.path,
             "width": state.width,
@@ -628,6 +670,10 @@ extension LocalStudioBridge {
             "default_layout": state.framing.defaultLayout,
             "layout_segments_count": state.layoutSegments.count
         ]
+        if let cropMode = state.framing.cropMode {
+            out["crop_mode"] = cropMode
+        }
+        return out
     }
 
     private func handleAddZoom(_ request: [String: Any]) throws -> [String: Any] {
@@ -793,6 +839,279 @@ extension LocalStudioBridge {
             "inspect_dir_path": result.inspectDirPath,
             "report": result.report
         ]
+    }
+
+    // MARK: - Podcast-to-Clips & Brand Kit Handlers
+
+    private func handleImportMedia(_ request: [String: Any]) throws -> [String: Any] {
+        guard let rawPath = request["media_path"] as? String, !rawPath.isEmpty else {
+            throw BridgeError.message("media_path is required.")
+        }
+        let mediaURL = try validateNoTraversal(rawPath)
+        let title = request["title"] as? String
+        let transcriptPath: String?
+        if let rawTx = request["transcript_path"] as? String, !rawTx.isEmpty {
+            transcriptPath = try validateNoTraversal(rawTx).path
+        } else {
+            transcriptPath = nil
+        }
+
+        let result = try ExternalMediaImporter.importFile(
+            at: mediaURL,
+            title: title,
+            transcriptPath: transcriptPath,
+            historyStore: historyStore,
+            runtime: editEngine.runtime
+        )
+        var payload: [String: Any] = [
+            "ok": true,
+            "media_path": result.sourceURL.path,
+            "title": result.title,
+            "handoff_path": result.handoffURL.path,
+            "history_item_id": result.historyItem.id.uuidString,
+            "duration_seconds": result.probe.durationSeconds,
+            "has_video": result.probe.hasVideo,
+            "has_audio": result.probe.hasAudio
+        ]
+        if let w = result.probe.width { payload["width"] = w }
+        if let h = result.probe.height { payload["height"] = h }
+        if let fps = result.probe.fps { payload["fps"] = fps }
+        if let vCodec = result.probe.videoCodec { payload["video_codec"] = vCodec }
+        if let aCodec = result.probe.audioCodec { payload["audio_codec"] = aCodec }
+        if let proj = result.projectDir { payload["project_dir"] = proj.path }
+        if let wordCount = result.attachedTranscriptWordCount {
+            payload["attached_transcript_word_count"] = wordCount
+        }
+        return payload
+    }
+
+    private func handleListBrandKits(_ request: [String: Any]) -> [String: Any] {
+        let seedIfEmpty = (request["seed_starter_if_empty"] as? Bool) ?? false
+        let kits = brandKitStore.listKits(seedStarterIfEmpty: seedIfEmpty)
+        return [
+            "ok": true,
+            "count": kits.count,
+            "directory": brandKitStore.directory.path,
+            "brand_kits": kits.map { $0.jsonDictionary() }
+        ]
+    }
+
+    private func handleSaveBrandKit(_ request: [String: Any]) throws -> [String: Any] {
+        let requestedSlug = (request["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requestedName = (request["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Load existing kit when updating by slug or name
+        var kit: BrandKit
+        if let slug = requestedSlug, !slug.isEmpty, let existing = brandKitStore.loadKit(idOrSlug: slug) {
+            kit = existing
+        } else if let name = requestedName, !name.isEmpty, let existing = brandKitStore.loadKit(idOrSlug: name) {
+            kit = existing
+        } else {
+            guard let name = requestedName, !name.isEmpty else {
+                throw BridgeError.message("name is required when creating a new Brand Kit.")
+            }
+            kit = BrandKit(slug: requestedSlug ?? name, name: name)
+        }
+
+        if let name = requestedName, !name.isEmpty { kit.name = name }
+        if let slug = requestedSlug, !slug.isEmpty { kit.slug = BrandKit.slugify(slug) }
+        if let primary = request["primary_color"] as? String { kit.primaryColor = primary }
+        if let secondary = request["secondary_color"] as? String { kit.secondaryColor = secondary }
+        if let accent = request["accent_color"] as? String { kit.accentColor = accent }
+        if let text = request["text_color"] as? String { kit.textColor = text }
+        if let bg = request["background"] as? [String: Any] {
+            kit.background = CatchBackgroundStyle(
+                type: (bg["type"] as? String) ?? kit.background.type,
+                value: (bg["value"] as? String) ?? kit.background.value,
+                gradient: bg["gradient"] as? [String] ?? kit.background.gradient
+            )
+        }
+        if let font = request["font_family"] as? String {
+            kit.fontFamily = font
+            kit.captionConfig.fontFamily = font
+        }
+        if let hookSize = numericDouble(request["hook_headline_font_size"]) {
+            kit.hookHeadlineFontSize = hookSize
+        }
+        if let cap = request["caption_config"] as? [String: Any] {
+            kit.captionConfig = CatchCaptionConfig(
+                enabled: (cap["enabled"] as? Bool) ?? kit.captionConfig.enabled,
+                style: (cap["style"] as? String) ?? kit.captionConfig.style,
+                position: (cap["position"] as? String) ?? kit.captionConfig.position,
+                fontFamily: (cap["font_family"] as? String) ?? kit.captionConfig.fontFamily,
+                fontSize: numericDouble(cap["font_size"]) ?? kit.captionConfig.fontSize,
+                highlightColor: (cap["highlight_color"] as? String) ?? kit.captionConfig.highlightColor,
+                maxWordsPerLine: (cap["max_words_per_line"] as? Int) ?? kit.captionConfig.maxWordsPerLine
+            )
+        }
+        if let ratio = request["default_aspect_ratio"] as? String { kit.defaultAspectRatio = ratio }
+        if let crop = request["crop_mode"] as? String { kit.cropMode = crop }
+        if let pad = numericDouble(request["padding"]) { kit.padding = pad }
+        if let rad = numericDouble(request["corner_radius"]) { kit.cornerRadius = rad }
+        if let shadow = request["shadow"] as? Bool { kit.shadow = shadow }
+
+        if let logo = request["logo_path"] as? String {
+            kit.logoPath = logo.isEmpty ? nil : try validateNoTraversal(logo).path
+        }
+        if let logoPos = request["logo_position"] as? String { kit.logoPosition = logoPos }
+        if let intro = request["intro_path"] as? String {
+            kit.introPath = intro.isEmpty ? nil : try validateNoTraversal(intro).path
+        }
+        if let outro = request["outro_path"] as? String {
+            kit.outroPath = outro.isEmpty ? nil : try validateNoTraversal(outro).path
+        }
+        if let music = request["music_bed_path"] as? String {
+            kit.musicBedPath = music.isEmpty ? nil : try validateNoTraversal(music).path
+        }
+        if let gain = numericDouble(request["music_gain_db"]) { kit.musicGainDB = gain }
+        if let sfx = request["sfx_library_dir"] as? String {
+            kit.sfxLibraryDir = sfx.isEmpty ? nil : try validateNoTraversal(sfx).path
+        }
+
+        if let rawRules = request["dated_rules"] as? [[String: Any]] {
+            var parsed: [BrandKitRule] = []
+            for r in rawRules {
+                guard let ruleText = r["rule"] as? String, !ruleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    continue
+                }
+                parsed.append(BrandKitRule(
+                    id: (r["id"] as? String) ?? "rule-\(UUID().uuidString.prefix(8))",
+                    date: (r["date"] as? String) ?? BrandKitRule.todayISOString(),
+                    rule: ruleText,
+                    source: (r["source"] as? String) ?? "mcp"
+                ))
+            }
+            kit.datedRules = parsed
+        }
+        if let appendRule = request["append_rule"] as? String, !appendRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            kit.datedRules.append(BrandKitRule(
+                date: (request["append_rule_date"] as? String) ?? BrandKitRule.todayISOString(),
+                rule: appendRule,
+                source: (request["append_rule_source"] as? String) ?? "revision"
+            ))
+        }
+
+        let saved = try brandKitStore.saveKit(kit)
+        return [
+            "ok": true,
+            "file_path": saved.fileURL.path,
+            "preview_html_path": saved.previewHTMLURL.path,
+            "brand_kit": saved.kit.jsonDictionary()
+        ]
+    }
+
+    private func handleScoreEpisodeMoments(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveOrInitProjectDirectory(from: request)
+        let targetCount = (request["target_count"] as? Int) ?? 6
+        let minDuration = numericDouble(request["min_duration"]) ?? 20.0
+        let maxDuration = numericDouble(request["max_duration"]) ?? 65.0
+        let paddingMs = numericDouble(request["padding_ms"]) ?? 120.0
+        let searchWindowMs = numericDouble(request["search_window_ms"]) ?? 200.0
+
+        let plan = try clipPipelineEngine.scoreMoments(
+            projectDir: projectDir,
+            targetCount: targetCount,
+            minDuration: minDuration,
+            maxDuration: maxDuration,
+            paddingMs: paddingMs,
+            searchWindowMs: searchWindowMs
+        )
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "clips_plan_path": ClipPipelineEngine.clipsPlanURL(in: projectDir).path,
+            "clips_count": plan.clips.count,
+            "plan": plan.jsonDictionary()
+        ]
+    }
+
+    private func handleUpdateClipPlan(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveProjectDirectory(from: request)
+        let brandKitID = request["brand_kit_id"] as? String
+        let approveAll = request["approve_all"] as? Bool
+        let reorderIDs = request["reorder_ids"] as? [String]
+
+        var patches: [ClipPipelineEngine.ClipPatch] = []
+        if let rawClips = request["clips"] as? [[String: Any]] {
+            for entry in rawClips {
+                guard let id = entry["id"] as? String, !id.isEmpty else {
+                    throw BridgeError.message("Each item in clips must include string id.")
+                }
+                patches.append(ClipPipelineEngine.ClipPatch(
+                    id: id,
+                    title: entry["title"] as? String,
+                    hookText: entry["hook_text"] as? String,
+                    rawStart: numericDouble(entry["raw_start"] ?? entry["start"]),
+                    rawEnd: numericDouble(entry["raw_end"] ?? entry["end"]),
+                    approved: entry["approved"] as? Bool,
+                    cropMode: entry["crop_mode"] as? String,
+                    aspectRatios: entry["aspect_ratios"] as? [String]
+                ))
+            }
+        }
+
+        let updated = try clipPipelineEngine.updateClipPlan(
+            projectDir: projectDir,
+            brandKitID: brandKitID,
+            patches: patches,
+            reorderIDs: reorderIDs,
+            approveAll: approveAll
+        )
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "clips_plan_path": ClipPipelineEngine.clipsPlanURL(in: projectDir).path,
+            "approved_count": updated.clips.filter(\.approved).count,
+            "plan": updated.jsonDictionary()
+        ]
+    }
+
+    private func handleRenderClipBatch(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveProjectDirectory(from: request)
+        let brandKitID = request["brand_kit_id"] as? String
+        let allowDefaultBrand = (request["allow_default_brand"] as? Bool) ?? false
+        let quality = (request["quality"] as? String) ?? "standard"
+        let includeHorizontal = (request["include_horizontal"] as? Bool) ?? false
+
+        let summary = try clipPipelineEngine.renderApprovedClips(
+            projectDir: projectDir,
+            brandKitID: brandKitID,
+            allowDefaultBrand: allowDefaultBrand,
+            quality: quality,
+            includeHorizontal: includeHorizontal
+        )
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "render_results_path": ClipPipelineEngine.renderResultsURL(in: projectDir).path,
+            "summary": summary.jsonDictionary()
+        ]
+    }
+
+    private func handleExportClipDeliverables(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveProjectDirectory(from: request)
+        guard let rawDest = request["destination_dir"] as? String, !rawDest.isEmpty else {
+            throw BridgeError.message("destination_dir is required.")
+        }
+        let destURL = try validateNoTraversal(rawDest)
+        let bundle = try clipPipelineEngine.exportClipDeliverables(
+            projectDir: projectDir,
+            destinationDir: destURL
+        )
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "deliverables": bundle.jsonDictionary()
+        ]
+    }
+
+    private func resolveOrInitProjectDirectory(from request: [String: Any]) throws -> URL {
+        let projectDir = try resolveProjectDirectory(from: request)
+        if !FileManager.default.fileExists(atPath: CatchEditEngine.stateFileURL(in: projectDir).path) {
+            let takeURL = try resolveTakeURL(from: request)
+            _ = try editEngine.initEditProject(takeURL: takeURL)
+        }
+        return projectDir
     }
 
     private func numericDouble(_ value: Any?) -> Double? {

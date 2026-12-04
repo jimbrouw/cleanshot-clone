@@ -48,6 +48,9 @@ bash Tools/video-editor-agent/scripts/test.sh
 
 # Live end-to-end render + ffprobe + video-qa + History import smoke test
 CATCH_LIVE_HYPERFRAMES_SMOKE=1 swift test --filter HyperFramesLiveSmokeTests
+
+# Live 45s 16:9 -> 9:16 Podcast-to-Clips (zoom_to_speaker + blur_pad + QA + Premiere export) smoke test
+CATCH_LIVE_PODCAST_CLIPS_SMOKE=1 swift test --filter PodcastClipsLiveSmokeTests
 ```
 
 ### Runtime Doctor & Settings Overrides
@@ -71,8 +74,8 @@ Catch's `LocalMacVideoEditingRuntime` automatically discovers Homebrew (`/opt/ho
 ```
 
 **Security boundary (Read/Edit vs. Capture):**
-- Without `CATCH_CAPTURE_KEY`, the MCP server exposes **read, status, and non-destructive editing tools** (`status`, `list_takes`, `selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript`, `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`).
-- To additionally expose live capture controls (`load_script`, `screenshot`, `start`, `pause`, `resume`, `stop`), pass the key shown in Catch Settings via the `CATCH_CAPTURE_KEY` environment variable in your MCP client config.
+- Without `CATCH_CAPTURE_KEY`, the MCP server exposes **22 non-destructive editing, Brand Kit, and Podcast-to-Clips tools** (`list_takes`, `selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript`, `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`, `import_media`, `list_brand_kits`, `save_brand_kit`, `score_episode_moments`, `update_clip_plan`, `render_clip_batch`, `export_clip_deliverables`).
+- To additionally expose live capture controls (`load_script`, `screenshot`, `start`, `pause`, `resume`, `stop`, `status`), pass the key shown in Catch Settings via the `CATCH_CAPTURE_KEY` environment variable in your MCP client config.
 
 ---
 
@@ -97,7 +100,27 @@ Open any recorded take in **Catch Review Take** to use the native editing panel:
 
 ---
 
-## 3. Available Catch Studio MCP Tools (22 Tools)
+## 2.5 External Media Import, Brand Kits & 9:16 Podcast-to-Clips Pipeline
+
+Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.wav`, `.m4a`) into branded vertical `9:16` (and optional horizontal `16:9`) clips completely offline:
+
+1. **Non-Destructive External Import (`File -> Import Video / Episode…`, `⌘I` or `import_media`):**
+   - References source files **in place** (never copies or overwrites large multi-GB episode/ProRes files).
+   - Probes streams via AVFoundation / `ffprobe`, writes `<Name>.handoff.json` v2 with `TakeMediaStamp` immutability tracking, registers the episode in `HistoryStore`, and optionally attaches an existing `.srt`, `.vtt`, `.txt`, or Whisper `.json` transcript into `<Name>.catch-edit/`.
+2. **Reusable Brand Kits & "No Brand, No Edit" Safeguard:**
+   - Stored as open JSON files in `~/Library/Application Support/Catch/BrandKits/<slug>.json` (exportable/importable for shared client folders).
+   - Stores palette, background gradient/solid, typography, karaoke caption config, `9:16` / `1:1` / `16:9` / `4:5` safe zones (default `9:16`: top `14%`, bottom `26%`), `cropMode` (`zoom_to_speaker` | `blur_pad` | `center_fill`), optional logo watermark, intro/outro, optional local music bed with FFmpeg sidechain ducking (`-18 dB` default), and `datedRules` for revision learnings.
+   - Generates a self-contained **one-page HTML Brand Preview** (`Preview Brand Kit`) showing swatches, typography, sample hook card, sample karaoke caption, safe-zone overlay, and dated rules.
+   - Enforces the **"No Brand, No Edit" safeguard**: `render_clip_batch` refuses to render without an assigned Brand Kit (unless `allow_default_brand: true` is explicitly supplied) and returns a structured `missing_brand_kit` payload with recommended setup questions.
+3. **Offline Moment Scorer, Waveform-Snapped Cuts & Batch Export (`Podcast → 9:16 Clips` in Review Take):**
+   - Scores `transcript.source.json` + FFmpeg audio energy stats into ranked, non-overlapping 20–65s self-contained candidates saved to `<Episode>.catch-edit/clips-plan.json` (respecting major silence/topic breaks and rewarding question/stat/story hooks + clean sentence closures).
+   - Pads cuts (`120 ms` default), searches `±200 ms` via FFmpeg `silencedetect` to snap to quiet points, adds `15 ms` audio fades, and flags `"tight — check audio"` when no silence exists near a boundary.
+   - Renders approved clips in `9:16` (`1080×1920`) using **`zoom_to_speaker`** or **`blur_pad`** (blurred 9:16 background video behind crisp centered foreground) with karaoke captions, 3-second hook title card, logo watermark, and optional ducked music bed.
+   - Runs `tools/video-qa` Layer 1 + Layer 2, extracts per-card/hook/caption verification PNG stills into `qa/v1/inspect/`, blocks `FAIL` clips from auto-export, and exports a deliverables bundle containing `9:16` (and optional `16:9`) MP4s, output-time `.srt` + `.vtt` captions, `premiere-edit-list.md` + `premiere-edit-list.csv` (`HH:MM:SS:FF` source timecodes), `revision-ledger.json`, and `qa-stills/`.
+
+---
+
+## 3. Available Catch Studio MCP Tools (29 Tools)
 
 ### Recording & Status (Capture tools require `CATCH_CAPTURE_KEY`)
 - `status` — Get Studio state and any recording error.
@@ -124,6 +147,15 @@ Open any recorded take in **Catch Review Take** to use the native editing panel:
 - `render_take` — Deterministically render the composition via `hyperframes render` to a new immutable versioned MP4 (`renders/vN.mp4`).
 - `qa_take` — Run `tools/video-qa --lane hyperframes` against a rendered MP4, returning structured verdict, issues, and report/evidence paths.
 
+### External Media Import, Brand Kits & 9:16 Podcast-to-Clips
+- `import_media` — Non-destructively register a local video/audio episode in place (`.handoff.json` v2 + `HistoryStore` + optional `.srt`/`.vtt`/`.txt`/Whisper `.json` transcript).
+- `list_brand_kits` — List saved local Brand Kit JSON files.
+- `save_brand_kit` — Create/update a Brand Kit JSON (palette, typography, captions, crop mode, safe zones, local assets, `dated_rules` / `append_rule`) and generate its one-page HTML specimen preview.
+- `score_episode_moments` — Score a transcribed episode offline into ranked, non-overlapping, waveform-snapped clip candidates (`clips-plan.json`).
+- `update_clip_plan` — Approve, reject, reorder, assign a Brand Kit, or adjust clip bounds, hooks, crop modes (`zoom_to_speaker` / `blur_pad` / `center_fill`), and aspect ratios.
+- `render_clip_batch` — Render approved clips locally with Brand Kit + waveform-snapped cuts + `tools/video-qa` + per-card evidence stills (enforcing the "No Brand, No Edit" safeguard).
+- `export_clip_deliverables` — Export QA-passed MP4s, `.srt`/`.vtt` captions, `premiere-edit-list.{md,csv}` (`HH:MM:SS:FF` timecodes), `revision-ledger.json`, and QA stills.
+
 ---
 
 ## 4. Vendored Agent Skills (`Tools/video-editor-agent/.claude/skills/`)
@@ -145,12 +177,13 @@ The scrubbed editing toolkit includes 21 reusable workflow skills ready for Clau
 
 | Gate | Command | Result |
 | --- | --- | --- |
-| Swift Unit, Multi-Stream, MCP & Review UI Tests | `swift test` | **PASS** — 79 executed, 0 failures (2 opt-in skips: external fixture + live smoke) |
-| Release Binary Build | `swift build -c release` | **PASS** — clean production build (`31.41s`) |
+| Swift Unit, Multi-Stream, MCP, Brand Kit & Podcast Clips Tests | `swift test` | **PASS** — 94 executed, 0 failures (3 opt-in skips: external fixture + 2 live smoke tests) |
+| Release Binary Build | `swift build -c release` | **PASS** — clean production build (`35.76s`) |
 | Packaged App Bundle | `bash scripts/build-app.sh` | **PASS** — built & codesigned `build/Catch.app` |
-| Toolkit Offline Suites + Video QA Typecheck/Tests | `bash Tools/video-editor-agent/scripts/test.sh` | **PASS** — 106 executed, 104 passed, 2 opt-in skipped, 0 failures (`scripts/tests`: 17/18, `tools/editor/tests`: 26/26, skill JS tests: 14/14, `tools/video-qa` `tsc --noEmit` + tests: 47/48) |
-| Diff & Hygiene Checks | `git diff --check` and `bash Tools/video-editor-agent/scripts/scrub-check.sh` | **PASS** — zero whitespace errors, zero leaked paths/secrets |
-| Real End-to-End Render + QA + Import Smoke Test | `CATCH_LIVE_HYPERFRAMES_SMOKE=1 swift test --filter HyperFramesLiveSmokeTests` | **PASS** (`11.27s`) — full real pipeline verified (details below) |
+| Toolkit Offline Suites + Video QA Typecheck/Tests | `bash Tools/video-editor-agent/scripts/test.sh` | **PASS** — all offline Python, JS, TypeScript `tsc --noEmit`, and `video-qa` suites passed (0 failures) |
+| Diff & Hygiene Checks | `git diff --cached --check` and `bash Tools/video-editor-agent/scripts/scrub-check.sh --staged` | **PASS** — zero whitespace errors, zero leaked paths/secrets |
+| Real Single-Take Render + QA + Import Smoke Test | `CATCH_LIVE_HYPERFRAMES_SMOKE=1 swift test --filter HyperFramesLiveSmokeTests` | **PASS** (`11.27s`) — full real pipeline verified |
+| Real 45s 9:16 Podcast-to-Clips Batch Smoke Test | `CATCH_LIVE_PODCAST_CLIPS_SMOKE=1 swift test --filter PodcastClipsLiveSmokeTests` | **PASS** (`59.97s`) — real 45s 16:9 episode -> `import_media` -> Brand Kit -> 2 scored clips -> real `1080x1920` `zoom_to_speaker` (`6.1 MB`) & `blur_pad` (`6.9 MB`) HyperFrames renders -> `ffprobe` (`1080x1920`, `h264`, `aac`) -> `tools/video-qa` Layer 1+2 (`PASS_WITH_WARNINGS`) + 3 PNG stills/clip -> deliverables bundle (MP4 + SRT + VTT + Premiere CSV/MD + ledger) -> `raw_episode_unchanged=true` |
 
 #### Live End-to-End Smoke Test Telemetry (`HyperFramesLiveSmokeTests`)
 - **Synthetic multi-stream Catch Studio take:** 5.000s (`screen.mp4` 1280x720@30fps + `camera.mp4` 640x360@30fps + `mic.wav` 48kHz stereo with a 1.4s mid-clip silence gap + `composite.mp4` + `.catch-captions.json` + `.handoff.json` v2).

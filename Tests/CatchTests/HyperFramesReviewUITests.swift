@@ -380,4 +380,94 @@ final class HyperFramesReviewUITests: XCTestCase {
         let savedInstructions = try String(contentsOf: projectDir.appendingPathComponent("agent-instructions.md"), encoding: .utf8)
         XCTAssertEqual(savedInstructions, "Zoom into the terminal at 0.8s and add a callout.")
     }
+
+    @MainActor
+    func testLinkedPlayheadStartEndScrubbingAndFrameActions() async throws {
+        let fx = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: fx.root) }
+
+        let engine = CatchEditEngine(runtime: fx.runtime, executor: fx.executor)
+        let controller = HyperFramesEditController(
+            bundle: fx.bundle,
+            runtime: fx.runtime,
+            historyStore: fx.history,
+            engine: engine,
+            executor: fx.canceller
+        )
+        let reviewModel = TakeReviewModel(bundle: fx.bundle, hyperFramesController: controller)
+        for _ in 0..<40 where !reviewModel.playable {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(reviewModel.playable)
+        reviewModel.nominalFPS = 30.0
+
+        // 1. Scrubbing Start slider moves the linked video playhead; End never falls behind Start
+        reviewModel.updateStart(1.0, scrubPlayer: true)
+        XCTAssertEqual(reviewModel.start, 1.0, accuracy: 0.001)
+        XCTAssertEqual(reviewModel.playhead, 1.0, accuracy: 0.001)
+        XCTAssertEqual(reviewModel.currentFrameNumber, 30)
+
+        // 2. Step forward/backward by 1 frame and bind Start / End from the video playhead
+        reviewModel.stepFrame(by: 3)
+        XCTAssertEqual(reviewModel.playhead, 1.1, accuracy: 0.002)
+        reviewModel.setStartToPlayhead()
+        XCTAssertEqual(reviewModel.start, 1.1, accuracy: 0.002)
+
+        reviewModel.seek(to: 2.0, pause: true)
+        reviewModel.setEndToPlayhead()
+        XCTAssertEqual(reviewModel.end, 2.0, accuracy: 0.001)
+
+        // 3. Add a timecoded Comment at the current frame -> appends to instructions & persists marker
+        let commentMarker = await controller.performAddFrameAction(
+            kind: .comment,
+            at: reviewModel.playhead,
+            fps: reviewModel.nominalFPS,
+            text: "Tighten reaction here"
+        )
+        XCTAssertNotNil(commentMarker)
+        XCTAssertTrue(controller.customInstructions.contains("[00:02.0 · f60] Tighten reaction here"))
+        XCTAssertEqual(controller.frameMarkers.count, 1)
+
+        // 4. Add Callout, Zoom, and Cut Range actions directly onto the HyperFrames project
+        let calloutMarker = await controller.performAddFrameAction(
+            kind: .callout,
+            at: 0.5,
+            fps: 30.0,
+            text: "Watch this"
+        )
+        let zoomMarker = await controller.performAddFrameAction(
+            kind: .zoom,
+            at: 1.0,
+            fps: 30.0,
+            text: "Punch in"
+        )
+        let cutMarker = await controller.performAddFrameAction(
+            kind: .cutRange,
+            at: reviewModel.start,
+            endTime: reviewModel.end,
+            fps: 30.0,
+            text: "Remove filler"
+        )
+        XCTAssertNotNil(calloutMarker)
+        XCTAssertNotNil(zoomMarker)
+        XCTAssertNotNil(cutMarker)
+        XCTAssertEqual(controller.frameMarkers.count, 4)
+
+        let projectDir = try XCTUnwrap(controller.activeProjectDir)
+        let state = try engine.loadState(in: projectDir)
+        let edl = try engine.loadOrCreateEDL(state: state, in: projectDir)
+        XCTAssertEqual(state.callouts.count, 1)
+        XCTAssertEqual(state.callouts.first?.text, "Watch this")
+        XCTAssertEqual(state.zooms.count, 1)
+        XCTAssertEqual(state.zooms.first?.scale, 1.35)
+        XCTAssertEqual(edl.cuts.count, 1)
+        XCTAssertEqual(edl.cuts.first?.start ?? -1, 1.1, accuracy: 0.01)
+        XCTAssertEqual(edl.cuts.first?.end ?? -1, 2.0, accuracy: 0.01)
+
+        // 5. Removing a marker persists cleanly
+        if let id = commentMarker?.id {
+            controller.removeFrameMarker(id)
+        }
+        XCTAssertEqual(controller.frameMarkers.count, 3)
+    }
 }

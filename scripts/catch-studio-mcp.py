@@ -27,9 +27,16 @@ EDITING_TOOLS = {
     "add_motion_graphics",
     "render_take",
     "qa_take",
+    "import_media",
+    "list_brand_kits",
+    "save_brand_kit",
+    "score_episode_moments",
+    "update_clip_plan",
+    "render_clip_batch",
+    "export_clip_deliverables",
 }
 
-LONG_RUNNING_TOOLS = {"transcribe_take", "render_take", "qa_take", "tighten_pauses"}
+LONG_RUNNING_TOOLS = {"transcribe_take", "render_take", "qa_take", "tighten_pauses", "score_episode_moments", "render_clip_batch"}
 
 TOOLS = [
     # --- Capture-key-gated Studio control tools ---
@@ -76,12 +83,13 @@ TOOLS = [
     }, []),
 
     # --- Tella-style granular declarative editing tools ---
-    ("transcribe_take", "Generate word-level source timestamps via HyperFrames/Whisper (or Catch captions sidecar) and remap through the active EDL.", {
+    ("transcribe_take", "Generate word-level source timestamps via HyperFrames/Whisper (or Catch captions sidecar / external transcript file) and remap through the active EDL.", {
         "take_path": {"type": "string"},
         "project_dir": {"type": "string"},
         "engine": {"type": "string", "enum": ["auto", "hyperframes", "whisper", "captions_sidecar"]},
         "language": {"type": "string"},
         "force": {"type": "boolean"},
+        "transcript_path": {"type": "string"},
     }, []),
     ("cut_by_transcript", "Remove source time ranges, phrases, or word indices via cumulative EDL and remap transcript + timeline events with edl-tighten.", {
         "take_path": {"type": "string"},
@@ -128,6 +136,7 @@ TOOLS = [
         "shadow": {"type": "boolean"},
         "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:5"]},
         "default_layout": {"type": "string", "enum": ["screen_with_pip", "screen_only", "camera_only", "split_horizontal", "split_vertical"]},
+        "crop_mode": {"type": "string", "enum": ["zoom_to_speaker", "blur_pad", "center_fill"]},
         "segments": {
             "type": "array",
             "items": {
@@ -208,6 +217,122 @@ TOOLS = [
         "skip_frames": {"type": "boolean"},
         "require_layers": {"type": "array", "items": {"type": "string"}},
     }, []),
+
+    # --- External media import, Brand Kits & 9:16 Podcast-to-Clips pipeline ---
+    ("import_media", "Non-destructively register an external local video/audio episode in place (writes .handoff.json v2, registers in HistoryStore, optionally attaches an existing .srt/.vtt/.txt/.json transcript).", {
+        "media_path": {"type": "string"},
+        "title": {"type": "string"},
+        "transcript_path": {"type": "string"},
+    }, ["media_path"]),
+    ("list_brand_kits", "List saved reusable Brand Kit JSON files stored locally in Catch.", {
+        "seed_starter_if_empty": {"type": "boolean"},
+    }, []),
+    ("save_brand_kit", "Create or update a Brand Kit JSON (colors, typography, karaoke captions, 9:16 crop mode, local assets, dated revision rules) and generate its one-page HTML specimen preview.", {
+        "name": {"type": "string"},
+        "slug": {"type": "string"},
+        "primary_color": {"type": "string"},
+        "secondary_color": {"type": "string"},
+        "accent_color": {"type": "string"},
+        "text_color": {"type": "string"},
+        "background": {
+            "type": "object",
+            "properties": {
+                "type": {"type": "string"},
+                "value": {"type": "string"},
+                "gradient": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "font_family": {"type": "string"},
+        "hook_headline_font_size": {"type": "number"},
+        "caption_config": {
+            "type": "object",
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "style": {"type": "string"},
+                "position": {"type": "string"},
+                "font_family": {"type": "string"},
+                "font_size": {"type": "number"},
+                "highlight_color": {"type": "string"},
+                "max_words_per_line": {"type": "integer"},
+            },
+        },
+        "default_aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:5"]},
+        "crop_mode": {"type": "string", "enum": ["zoom_to_speaker", "blur_pad", "center_fill"]},
+        "padding": {"type": "number"},
+        "corner_radius": {"type": "number"},
+        "shadow": {"type": "boolean"},
+        "logo_path": {"type": "string"},
+        "logo_position": {"type": "string", "enum": ["top_left", "top_right", "bottom_left", "bottom_right"]},
+        "intro_path": {"type": "string"},
+        "outro_path": {"type": "string"},
+        "music_bed_path": {"type": "string"},
+        "music_gain_db": {"type": "number"},
+        "sfx_library_dir": {"type": "string"},
+        "dated_rules": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "date": {"type": "string"},
+                    "rule": {"type": "string"},
+                    "source": {"type": "string"},
+                },
+                "required": ["rule"],
+            },
+        },
+        "append_rule": {"type": "string"},
+        "append_rule_date": {"type": "string"},
+        "append_rule_source": {"type": "string"},
+    }, []),
+    ("score_episode_moments", "Score a transcribed episode offline into ranked, non-overlapping waveform-snapped clip candidates saved to clips-plan.json.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "target_count": {"type": "integer", "minimum": 1, "maximum": 20},
+        "min_duration": {"type": "number"},
+        "max_duration": {"type": "number"},
+        "padding_ms": {"type": "number"},
+        "search_window_ms": {"type": "number"},
+    }, []),
+    ("update_clip_plan", "Approve, reject, reorder, assign a Brand Kit, or adjust clip in/out bounds, title, hook text, crop mode, and aspect ratios in clips-plan.json.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "brand_kit_id": {"type": "string"},
+        "approve_all": {"type": "boolean"},
+        "reorder_ids": {"type": "array", "items": {"type": "string"}},
+        "clips": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "hook_text": {"type": "string"},
+                    "raw_start": {"type": "number"},
+                    "raw_end": {"type": "number"},
+                    "start": {"type": "number"},
+                    "end": {"type": "number"},
+                    "approved": {"type": "boolean"},
+                    "crop_mode": {"type": "string", "enum": ["zoom_to_speaker", "blur_pad", "center_fill"]},
+                    "aspect_ratios": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["id"],
+            },
+        },
+    }, []),
+    ("render_clip_batch", "Render approved clips locally with a saved Brand Kit (enforcing No Brand No Edit safeguard), waveform-snapped cuts, 9:16 crop modes, video-qa Layer 1+2, and per-card evidence stills.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "brand_kit_id": {"type": "string"},
+        "allow_default_brand": {"type": "boolean"},
+        "quality": {"type": "string", "enum": ["draft", "standard", "high"]},
+        "include_horizontal": {"type": "boolean"},
+    }, []),
+    ("export_clip_deliverables", "Export all QA-passed clips (MP4s, SRT/VTT captions, Premiere HH:MM:SS:FF edit lists in .md/.csv, revision-ledger.json, and QA stills) to destination_dir.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "destination_dir": {"type": "string"},
+    }, ["destination_dir"]),
 ]
 
 TOOLS_BY_NAME = {entry[0]: entry for entry in TOOLS}
@@ -220,7 +345,7 @@ def call_bridge(name, arguments):
     body = json.dumps(request, ensure_ascii=False).encode() + b"\n"
     if len(body) > MAX_MESSAGE:
         raise ValueError("Request exceeds the bridge size limit.")
-    timeout = 330 if name in LONG_RUNNING_TOOLS else 65
+    timeout = 610 if name == "render_clip_batch" else (330 if name in LONG_RUNNING_TOOLS else 65)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(timeout)
         connection.connect(SOCKET_PATH)

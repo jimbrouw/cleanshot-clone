@@ -1389,8 +1389,8 @@ public final class CatchEditEngine: @unchecked Sendable {
             #stage[data-crop-mode="blur_pad"] #stream-screen,
             #stage[data-crop-mode="blur_pad"][data-layout="camera_only"] #stream-camera { object-fit: contain; width: 100%; height: 100%; background: transparent; filter: drop-shadow(0 20px 44px rgba(0,0,0,0.6)); }
             #stage[data-crop-mode="center_fill"] #stream-screen { object-fit: cover; object-position: 50% 50%; }
-            #stage[data-layout="screen_only"] #stream-camera { opacity: 0; visibility: hidden; }
-            #stage[data-layout="camera_only"] #stream-screen { opacity: 0; visibility: hidden; }
+            #stage[data-layout="screen_only"]:has(#stream-screen) #stream-camera { opacity: 0; visibility: hidden; }
+            #stage[data-layout="camera_only"]:has(#stream-camera) #stream-screen { opacity: 0; visibility: hidden; }
             #stage[data-layout="camera_only"] #stream-camera { inset: 0; right: auto; bottom: auto; width: 100%; height: 100%; aspect-ratio: auto; border: none; border-radius: 0; box-shadow: none; }
             #stage[data-layout="split_horizontal"] #stream-screen { width: 66%; left: 0; right: auto; }
             #stage[data-layout="split_horizontal"] #stream-camera { left: 66%; right: 0; top: 0; bottom: 0; width: 34%; height: 100%; aspect-ratio: auto; border: none; border-left: 3px solid rgba(255,255,255,0.22); border-radius: 0; box-shadow: none; }
@@ -1642,22 +1642,29 @@ public final class CatchEditEngine: @unchecked Sendable {
         let mediaDir = compDir.appendingPathComponent("media", isDirectory: true)
         try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
 
-        let screenSourcePath = state.streams.screen ?? state.streams.composite ?? state.streams.primary
+        let isCameraOnlySource = state.streams.screen == nil
+            && state.streams.composite == nil
+            && state.streams.camera != nil
+        let screenSourcePath: String? = isCameraOnlySource
+            ? nil
+            : (state.streams.screen ?? state.streams.composite ?? state.streams.primary)
         let cameraSourcePath: String? = {
-            guard let cam = state.streams.camera, cam != screenSourcePath else { return nil }
+            guard let cam = state.streams.camera else { return nil }
+            if let scr = screenSourcePath, cam == scr { return nil }
             return cam
         }()
         let micSourcePath = state.streams.mic
 
-        let screenURL = URL(fileURLWithPath: screenSourcePath)
+        let screenURL = screenSourcePath.map { URL(fileURLWithPath: $0) }
         let cameraURL = cameraSourcePath.map { URL(fileURLWithPath: $0) }
         let micURL = micSourcePath.map { URL(fileURLWithPath: $0) }
 
-        let screenExists = FileManager.default.fileExists(atPath: screenURL.path)
+        let screenExists = screenURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         let cameraExists = cameraURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         let micExists = micURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
 
-        let screenHasAudio = screenExists && mediaHasTrack(at: screenURL, mediaType: .audio)
+        let screenHasAudio = screenURL.map { screenExists && mediaHasTrack(at: $0, mediaType: .audio) } ?? false
+        let cameraHasAudio = cameraURL.map { cameraExists && mediaHasTrack(at: $0, mediaType: .audio) } ?? false
         let hasCuts = !edl.cuts.isEmpty && windows.count > 0 && !(windows.count == 1 && windows[0].rawStart == 0 && abs(windows[0].rawEnd - max(state.sourceDuration, 0.1)) < 0.05)
 
         let screenDestName = "screen.mp4"
@@ -1686,9 +1693,9 @@ public final class CatchEditEngine: @unchecked Sendable {
             let ffmpeg = runtime.resolve(.ffmpeg)
             let fpsInt = max(1, Int(round(state.fps)))
 
-            if screenExists {
+            if let scrSrc = screenURL, screenExists {
                 stageSingleStream(
-                    source: screenURL,
+                    source: scrSrc,
                     destination: screenDest,
                     windows: windows,
                     hasCuts: hasCuts,
@@ -1705,7 +1712,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                     windows: windows,
                     hasCuts: hasCuts,
                     includeVideo: true,
-                    includeAudio: false,
+                    includeAudio: cameraHasAudio && !micExists && !screenHasAudio,
                     fps: fpsInt,
                     ffmpegPath: ffmpeg.isAvailable ? ffmpeg.path : nil
                 )
@@ -1732,6 +1739,8 @@ public final class CatchEditEngine: @unchecked Sendable {
             audioRel = "media/\(micName)"
         } else if screenHasAudio {
             audioRel = "media/\(screenDestName)"
+        } else if cameraHasAudio {
+            audioRel = "media/\(cameraDestName)"
         } else {
             audioRel = nil
         }
@@ -1795,6 +1804,9 @@ public final class CatchEditEngine: @unchecked Sendable {
         let aFlag = includeAudio ? 1 : 0
         let outLabels = (includeVideo ? "[outv]" : "") + (includeAudio ? "[outa]" : "")
         filterParts.append("\(concatInputs.joined())concat=n=\(windows.count):v=\(vFlag):a=\(aFlag)\(outLabels)")
+        if includeAudio {
+            filterParts.append("[outa]loudnorm=I=-14:TP=-1.5:LRA=11[outanorm]")
+        }
 
         let tempDest = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).tmp.\(destination.pathExtension)")
         try? FileManager.default.removeItem(at: tempDest)
@@ -1811,7 +1823,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             args.append("-vn")
         }
         if includeAudio {
-            args.append(contentsOf: ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
+            args.append(contentsOf: ["-map", "[outanorm]", "-c:a", "aac", "-b:a", "192k"])
         } else {
             args.append("-an")
         }
@@ -1857,7 +1869,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             return "\(url.path):\(size):\(Int64(mtime * 1000))"
         }
         let cutsSig = edl.cuts.map { String(format: "%.3f-%.3f", $0.start, $0.end) }.joined(separator: ",")
-        return "v2|\(fps)|\(stamp(screenURL))|\(stamp(cameraURL))|\(stamp(micURL))|\(cutsSig)"
+        return "v3|\(fps)|\(stamp(screenURL))|\(stamp(cameraURL))|\(stamp(micURL))|\(cutsSig)"
     }
 
     // MARK: - Toolkit Bridge Helpers (editor.py & remap-transcript.py)

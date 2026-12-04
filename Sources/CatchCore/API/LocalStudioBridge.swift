@@ -15,6 +15,15 @@ final class LocalStudioBridge: ObservableObject {
     var editNotes = ""
     var historyStore: HistoryStore = .shared
     var editEngine: CatchEditEngine = CatchEditEngine()
+    var brandKitStore: BrandKitStore = .shared
+    var clipPipelineEngineOverride: ClipPipelineEngine?
+    var clipPipelineEngine: ClipPipelineEngine {
+        clipPipelineEngineOverride ?? ClipPipelineEngine(
+            runtime: editEngine.runtime,
+            editEngine: editEngine,
+            brandKitStore: brandKitStore
+        )
+    }
     var openReviewTakeHandler: (URL) -> Void = { TakeReviewWindowController.shared.show(url: $0) }
     private var takeNotes: (script: String, notes: String)?
     var selectedStamp: TakeMediaStamp?
@@ -44,7 +53,14 @@ final class LocalStudioBridge: ObservableObject {
         "set_captions",
         "add_motion_graphics",
         "render_take",
-        "qa_take"
+        "qa_take",
+        "import_media",
+        "list_brand_kits",
+        "save_brand_kit",
+        "score_episode_moments",
+        "update_clip_plan",
+        "render_clip_batch",
+        "export_clip_deliverables"
     ]
 
     func enable() {
@@ -272,8 +288,9 @@ final class LocalStudioBridge: ObservableObject {
         let semaphore = DispatchSemaphore(value: 0)
         var response: [String: Any] = ["error": "Bridge request timed out."]
         let action = request["action"] as? String
-        let isLongEditingAction = action == "render_take" || action == "qa_take" || action == "transcribe_take"
-        let operationTimeout: TimeInterval = isLongEditingAction ? 320 : 60
+        let isBatchRenderAction = action == "render_clip_batch"
+        let isLongEditingAction = action == "render_take" || action == "qa_take" || action == "transcribe_take" || action == "score_episode_moments"
+        let operationTimeout: TimeInterval = isBatchRenderAction ? 600 : (isLongEditingAction ? 320 : 60)
         let operationDeadline = ProcessInfo.processInfo.systemUptime + operationTimeout
         DispatchQueue.main.async {
             guard ProcessInfo.processInfo.systemUptime < operationDeadline,

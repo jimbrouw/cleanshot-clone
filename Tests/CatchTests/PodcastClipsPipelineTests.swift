@@ -617,4 +617,281 @@ final class PodcastClipsPipelineTests: XCTestCase {
         XCTAssertTrue(vtt.hasPrefix("WEBVTT\n\n"))
         XCTAssertTrue(vtt.contains("00:00:00.000 --> 00:00:01.400\nHello podcast world"))
     }
+
+    // MARK: - Milestone C: MCP Contract Tests (7 New Tools, Security Boundary & Safeguard)
+
+    private func mcpScriptURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("scripts/catch-studio-mcp.py")
+    }
+
+    private func sendMCPRequests(
+        _ messages: [[String: Any]],
+        captureKey: String? = nil
+    ) async throws -> [[String: Any]] {
+        let script = mcpScriptURL()
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                process.arguments = [script.path]
+                var env = ProcessInfo.processInfo.environment.filter { $0.key != "CATCH_CAPTURE_KEY" }
+                if let captureKey { env["CATCH_CAPTURE_KEY"] = captureKey }
+                process.environment = env
+                let input = Pipe()
+                let output = Pipe()
+                process.standardInput = input
+                process.standardOutput = output
+                do {
+                    try process.run()
+                    for message in messages {
+                        let data = try JSONSerialization.data(withJSONObject: message)
+                        input.fileHandleForWriting.write(data + Data([10]))
+                    }
+                    try input.fileHandleForWriting.close()
+                    let raw = output.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    let lines = String(decoding: raw, as: UTF8.self).split(separator: "\n")
+                    let parsed: [[String: Any]] = try lines.map { line in
+                        guard let obj = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
+                            throw NSError(domain: "MCPTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Non-JSON MCP reply"])
+                        }
+                        return obj
+                    }
+                    continuation.resume(returning: parsed)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func parseToolPayload(_ reply: [String: Any]) throws -> (payload: [String: Any], isError: Bool) {
+        let result = try XCTUnwrap(reply["result"] as? [String: Any], "Expected result in reply: \(reply)")
+        let isError = (result["isError"] as? Bool) ?? false
+        let content = try XCTUnwrap(result["content"] as? [[String: Any]])
+        let text = try XCTUnwrap(content.first?["text"] as? String)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+        return (payload, isError)
+    }
+
+    @MainActor
+    func testAllSevenPodcastClipsMCPToolsAndSecurityBoundary() async throws {
+        let root = try makeTempDir("mcp-podcast-clips")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let episodeURL = root.appendingPathComponent("Podcast-Episode.mp4")
+        try await writeSyntheticMP4(to: episodeURL, width: 640, height: 360, durationSeconds: 4.0)
+        let rawEpisodeBefore = try Data(contentsOf: episodeURL)
+
+        let renderedFixture = root.appendingPathComponent("rendered-9x16.mp4")
+        try await writeSyntheticMP4(to: renderedFixture, width: 360, height: 640, durationSeconds: 1.5)
+
+        let srtURL = root.appendingPathComponent("Podcast-Episode.srt")
+        let srt = """
+        1
+        00:00:00,200 --> 00:00:01,800
+        Why do 90 percent of podcast editors waste four hours on manual clips?
+
+        2
+        00:00:02,100 --> 00:00:03,800
+        Here is the secret local workflow that cuts every short with waveform precision.
+        """
+        try srt.write(to: srtURL, atomically: true, encoding: .utf8)
+
+        let fakeHF = root.appendingPathComponent("fake-hf").path
+        let fakeQADir = root.appendingPathComponent("fake-qa", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeQADir, withIntermediateDirectories: true)
+
+        let runtime = MockClipRuntime(fakeHF: fakeHF, fakeQADir: fakeQADir.path, fakeNode: "/usr/bin/true")
+        let executor = MockClipExecutor(fakeHF: fakeHF, fakeQADir: fakeQADir.path, fixtureMP4: renderedFixture, failClipIDs: [])
+        let history = HistoryStore(rootDirectory: root.appendingPathComponent("History", isDirectory: true))
+        let brandStore = BrandKitStore(directory: root.appendingPathComponent("BrandKits", isDirectory: true))
+        let editEngine = CatchEditEngine(runtime: runtime, executor: executor)
+        let clipPipeline = ClipPipelineEngine(runtime: runtime, executor: executor, editEngine: editEngine, brandKitStore: brandStore)
+
+        let bridge = LocalStudioBridge.shared
+        let prevHistory = bridge.historyStore
+        let prevEngine = bridge.editEngine
+        let prevBrandStore = bridge.brandKitStore
+        let prevClipOverride = bridge.clipPipelineEngineOverride
+        defer {
+            bridge.disable()
+            bridge.historyStore = prevHistory
+            bridge.editEngine = prevEngine
+            bridge.brandKitStore = prevBrandStore
+            bridge.clipPipelineEngineOverride = prevClipOverride
+        }
+
+        bridge.historyStore = history
+        bridge.editEngine = editEngine
+        bridge.brandKitStore = brandStore
+        bridge.clipPipelineEngineOverride = clipPipeline
+        bridge.enable()
+        XCTAssertTrue(bridge.enabled)
+
+        // 1. Verify tools/list without CATCH_CAPTURE_KEY exposes all 7 new tools and hides capture tools
+        let listReplies = try await sendMCPRequests([
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"]
+        ], captureKey: nil)
+        let listResult = try XCTUnwrap(listReplies.first?["result"] as? [String: Any])
+        let tools = try XCTUnwrap(listResult["tools"] as? [[String: Any]])
+        let toolNames = Set(tools.compactMap { $0["name"] as? String })
+
+        let expectedNewTools: Set<String> = [
+            "import_media",
+            "list_brand_kits",
+            "save_brand_kit",
+            "score_episode_moments",
+            "update_clip_plan",
+            "render_clip_batch",
+            "export_clip_deliverables"
+        ]
+        XCTAssertTrue(expectedNewTools.isSubset(of: toolNames), "Missing tools: \(expectedNewTools.subtracting(toolNames))")
+        XCTAssertFalse(toolNames.contains("start"), "Capture tools must remain hidden without CATCH_CAPTURE_KEY")
+        XCTAssertFalse(toolNames.contains("screenshot"), "Capture tools must remain hidden without CATCH_CAPTURE_KEY")
+
+        // 2. End-to-end MCP call sequence (no CATCH_CAPTURE_KEY required)
+        let exportDir = root.appendingPathComponent("MCPExport", isDirectory: true)
+        let replies = try await sendMCPRequests([
+            // Path traversal denial on import_media
+            ["jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": [
+                "name": "import_media",
+                "arguments": ["media_path": root.path + "/../evil.mp4"]
+            ]],
+            // Real non-destructive import_media + transcript
+            ["jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": [
+                "name": "import_media",
+                "arguments": [
+                    "media_path": episodeURL.path,
+                    "title": "MCP Podcast Episode",
+                    "transcript_path": srtURL.path
+                ]
+            ]],
+            // list_brand_kits (initially empty)
+            ["jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": [
+                "name": "list_brand_kits",
+                "arguments": [:]
+            ]],
+            // score_episode_moments
+            ["jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": [
+                "name": "score_episode_moments",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "target_count": 2,
+                    "min_duration": 3.0,
+                    "max_duration": 10.0
+                ]
+            ]],
+            // render_clip_batch without a Brand Kit -> must fail with missing_brand_kit safeguard
+            ["jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": [
+                "name": "render_clip_batch",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "quality": "draft"
+                ]
+            ]],
+            // save_brand_kit
+            ["jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": [
+                "name": "save_brand_kit",
+                "arguments": [
+                    "name": "Podcast Brand Alpha",
+                    "slug": "podcast-alpha",
+                    "primary_color": "#0D44E8",
+                    "accent_color": "#FACC15",
+                    "crop_mode": "blur_pad",
+                    "append_rule": "Keep captions above bottom 26% safe zone."
+                ]
+            ]],
+            // update_clip_plan (assign Brand Kit + toggle crop_mode)
+            ["jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": [
+                "name": "update_clip_plan",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "brand_kit_id": "podcast-alpha",
+                    "clips": [
+                        ["id": "clip-01", "approved": true, "crop_mode": "zoom_to_speaker"]
+                    ]
+                ]
+            ]],
+            // render_clip_batch with Brand Kit -> succeeds
+            ["jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": [
+                "name": "render_clip_batch",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "brand_kit_id": "podcast-alpha",
+                    "quality": "draft"
+                ]
+            ]],
+            // Path traversal denial on export_clip_deliverables
+            ["jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": [
+                "name": "export_clip_deliverables",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "destination_dir": root.path + "/../escape-export"
+                ]
+            ]],
+            // Valid export_clip_deliverables
+            ["jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": [
+                "name": "export_clip_deliverables",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "destination_dir": exportDir.path
+                ]
+            ]]
+        ], captureKey: nil)
+
+        XCTAssertEqual(replies.count, 10)
+
+        let (r10, err10) = try parseToolPayload(replies[0])
+        XCTAssertTrue(err10, "Traversal on import_media must fail: \(r10)")
+
+        let (r11, err11) = try parseToolPayload(replies[1])
+        XCTAssertFalse(err11, "import_media failed: \(r11)")
+        XCTAssertEqual(r11["ok"] as? Bool, true)
+        XCTAssertGreaterThan(r11["attached_transcript_word_count"] as? Int ?? 0, 10)
+
+        let (r12, err12) = try parseToolPayload(replies[2])
+        XCTAssertFalse(err12)
+        XCTAssertEqual(r12["count"] as? Int, 0)
+
+        let (r13, err13) = try parseToolPayload(replies[3])
+        XCTAssertFalse(err13, "score_episode_moments failed: \(r13)")
+        XCTAssertGreaterThanOrEqual(r13["clips_count"] as? Int ?? 0, 1)
+
+        // Safeguard check
+        let (r14, err14) = try parseToolPayload(replies[4])
+        XCTAssertTrue(err14, "render_clip_batch without Brand Kit must be rejected")
+        XCTAssertEqual(r14["code"] as? String, "missing_brand_kit")
+        XCTAssertNotNil(r14["recommendedQuestions"] as? [[String: Any]])
+
+        let (r15, err15) = try parseToolPayload(replies[5])
+        XCTAssertFalse(err15, "save_brand_kit failed: \(r15)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (r15["preview_html_path"] as? String) ?? ""))
+
+        let (r16, err16) = try parseToolPayload(replies[6])
+        XCTAssertFalse(err16, "update_clip_plan failed: \(r16)")
+        XCTAssertGreaterThanOrEqual(r16["approved_count"] as? Int ?? 0, 1)
+
+        let (r17, err17) = try parseToolPayload(replies[7])
+        XCTAssertFalse(err17, "render_clip_batch failed: \(r17)")
+        let summaryDict = try XCTUnwrap(r17["summary"] as? [String: Any])
+        XCTAssertGreaterThanOrEqual(summaryDict["passedCount"] as? Int ?? 0, 1)
+
+        let (_, err18) = try parseToolPayload(replies[8])
+        XCTAssertTrue(err18, "Path traversal on export_clip_deliverables must fail")
+
+        let (r19, err19) = try parseToolPayload(replies[9])
+        XCTAssertFalse(err19, "export_clip_deliverables failed: \(r19)")
+        let deliv = try XCTUnwrap(r19["deliverables"] as? [String: Any])
+        XCTAssertGreaterThanOrEqual(deliv["exportedClipCount"] as? Int ?? 0, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (deliv["premiereCSVPath"] as? String) ?? ""))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (deliv["premiereMarkdownPath"] as? String) ?? ""))
+
+        // Verify source file byte-for-byte untouched
+        XCTAssertEqual(try Data(contentsOf: episodeURL), rawEpisodeBefore)
+    }
 }

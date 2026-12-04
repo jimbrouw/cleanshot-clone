@@ -965,12 +965,21 @@ public final class ClipPipelineEngine: @unchecked Sendable {
 
         for i in 0..<sentences.count {
             let winStart = sentences[i].start
+            let leadingGap: Double = i == 0 ? 2.0 : max(0.0, sentences[i].start - sentences[i - 1].end)
             for j in i..<sentences.count {
+                // Do not bridge a candidate clip across a major silence / topic break (>= 1.8s)
+                if j > i {
+                    let internalGap = sentences[j].start - sentences[j - 1].end
+                    if internalGap >= 1.8 {
+                        break
+                    }
+                }
                 let winEnd = sentences[j].end
                 let dur = winEnd - winStart
                 if dur < minDuration { continue }
                 if dur > maxDuration { break }
 
+                let trailingGap: Double = (j == sentences.count - 1) ? 2.0 : max(0.0, sentences[j + 1].start - sentences[j].end)
                 let slice = sentences[i...j]
                 let allWords = slice.flatMap(\.words)
                 guard !allWords.isEmpty else { continue }
@@ -1026,17 +1035,23 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                     score += 12.0
                 }
 
-                // 4. Clean sentence closure & duration sweet spot
+                // 4. Clean sentence closure, natural turn boundaries & duration sweet spot
                 var closureScore = 0.0
                 if sentences[j].endsCleanly {
-                    closureScore += 11.0
+                    closureScore += 8.0
                     reasons.append("Clean sentence closure")
                 } else {
-                    closureScore += 4.0
+                    closureScore += 3.0
+                }
+                if leadingGap >= 0.8 && trailingGap >= 0.8 {
+                    closureScore += 6.0
+                    reasons.append("Self-contained turn boundaries")
+                } else if leadingGap >= 0.8 || trailingGap >= 0.8 {
+                    closureScore += 3.0
                 }
                 let dist = abs(dur - idealCenter) / max(10.0, maxDuration - minDuration)
-                closureScore += max(2.0, 11.0 * (1.0 - min(1.0, dist)))
-                score += closureScore
+                closureScore += max(2.0, 8.0 * (1.0 - min(1.0, dist)))
+                score += min(22.0, closureScore)
 
                 let hook = extractHookHeadline(from: sentences[i].text)
                 let title = extractTitle(from: sentences[i].text, index: candidates.count + 1)

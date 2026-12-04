@@ -119,6 +119,7 @@ final class TakeReviewModel: ObservableObject {
     @Published private(set) var source: URL
     let player: AVPlayer
     @Published var duration: Double = 0
+    @Published var nominalFPS: Double = 30.0
     @Published var playable = false
     @Published var start: Double = 0
     @Published var end: Double = 0
@@ -247,6 +248,62 @@ final class TakeReviewModel: ObservableObject {
         replacePlaybackSource(with: url, resetTrimmedCopy: false)
     }
 
+    var currentFrameNumber: Int {
+        let fps = max(1.0, nominalFPS.isFinite ? nominalFPS : 30.0)
+        return Int((max(0, playhead) * fps).rounded())
+    }
+
+    var formattedPlayhead: String {
+        "\(HyperFramesFrameMarker.formatTimecode(playhead)) · f\(currentFrameNumber)"
+    }
+
+    func seek(to seconds: Double, pause: Bool = true) {
+        let clamped = min(max(0, seconds.isFinite ? seconds : 0), max(duration, 0))
+        if pause {
+            player.pause()
+        }
+        playhead = clamped
+        let target = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    func stepFrame(by delta: Int) {
+        let fps = max(1.0, nominalFPS.isFinite ? nominalFPS : 30.0)
+        seek(to: playhead + (Double(delta) / fps), pause: true)
+    }
+
+    func updateStart(_ value: Double, scrubPlayer: Bool = true) {
+        let maxBound = max(duration, 0)
+        let clamped = min(max(0, value), maxBound)
+        start = clamped
+        if end < start {
+            end = min(maxBound, max(start + 0.1, start))
+        }
+        if scrubPlayer {
+            seek(to: start, pause: true)
+        }
+    }
+
+    func updateEnd(_ value: Double, scrubPlayer: Bool = true) {
+        let maxBound = max(duration, 0)
+        let clamped = min(max(0, value), maxBound)
+        end = clamped
+        if start > end {
+            start = max(0, min(end - 0.1, end))
+        }
+        if scrubPlayer {
+            seek(to: end, pause: true)
+        }
+    }
+
+    func setStartToPlayhead() {
+        updateStart(playhead, scrubPlayer: false)
+    }
+
+    func setEndToPlayhead() {
+        updateEnd(playhead, scrubPlayer: false)
+    }
+
     private func replacePlaybackSource(with targetURL: URL, resetTrimmedCopy: Bool) {
         guard source.standardizedFileURL != targetURL.standardizedFileURL else { return }
         player.pause()
@@ -356,10 +413,12 @@ final class TakeReviewModel: ObservableObject {
         self.hyperFrames.onSelectPlaybackURL = { [weak self] nextURL in
             self?.switchToPlaybackURL(nextURL)
         }
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.05, preferredTimescale: 600), queue: .main) { [weak self] time in
             let seconds = time.seconds
             Task { @MainActor [weak self] in
-                self?.playhead = seconds
+                if seconds.isFinite {
+                    self?.playhead = max(0, seconds)
+                }
             }
         }
         loadSourceMetadata(for: initialURL)
@@ -384,9 +443,16 @@ final class TakeReviewModel: ObservableObject {
                 let time = try await asset.load(.duration)
                 let seconds = time.seconds
                 guard seconds.isFinite, seconds > 0 else { throw ReviewError.invalidDuration }
+                var detectedFPS: Double = 30.0
+                if let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
+                   let rate = try? await videoTrack.load(.nominalFrameRate),
+                   rate.isFinite, rate > 1 {
+                    detectedFPS = Double(rate)
+                }
                 await MainActor.run {
                     guard self.source == url else { return }
                     self.duration = seconds
+                    self.nominalFPS = detectedFPS
                     self.end = seconds
                     self.playable = true
                     if savedCaptions == nil && SFSpeechRecognizer.authorizationStatus() == .authorized {
@@ -540,10 +606,66 @@ private struct TakeReviewView: View {
                     }
                 }
 
-                // In-App HyperFrames AI Video Editing Panel (Runtime Banner, Version Switcher, Presets, Agent Edit)
+                // Linked Playhead & Frame Controls (directly synced to the video player above & Start/End sliders below)
+                HStack(spacing: 8) {
+                    Label(model.formattedPlayhead, systemImage: "film")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+
+                    Button {
+                        model.stepFrame(by: -1)
+                    } label: {
+                        Image(systemName: "backward.frame.fill")
+                    }
+                    .controlSize(.small)
+                    .help("Step back 1 frame")
+                    .disabled(model.duration <= 0)
+
+                    Button {
+                        model.stepFrame(by: 1)
+                    } label: {
+                        Image(systemName: "forward.frame.fill")
+                    }
+                    .controlSize(.small)
+                    .help("Step forward 1 frame")
+                    .disabled(model.duration <= 0)
+
+                    Divider().frame(height: 14)
+
+                    Button("Set Start (\(model.start, specifier: "%.1f")s)") {
+                        model.setStartToPlayhead()
+                    }
+                    .controlSize(.small)
+                    .help("Set Start point to the video's current playhead")
+                    .disabled(model.duration <= 0)
+
+                    Button("Set End (\(model.end, specifier: "%.1f")s)") {
+                        model.setEndToPlayhead()
+                    }
+                    .controlSize(.small)
+                    .help("Set End point to the video's current playhead")
+                    .disabled(model.duration <= 0)
+
+                    Spacer()
+
+                    Text("Selected \(max(0, model.end - model.start), specifier: "%.1f")s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                // In-App HyperFrames AI Video Editing Panel (Runtime Banner, Version Switcher, Frame Actions, Presets, Agent Edit)
                 HyperFramesReviewPanelView(
                     controller: model.hyperFrames,
                     rawFallbackURL: model.rawTrackURL,
+                    currentPlayhead: model.playhead,
+                    fps: model.nominalFPS,
+                    trimStart: model.start,
+                    trimEnd: model.end,
+                    onSeekToTime: { seconds in
+                        model.seek(to: seconds, pause: true)
+                    },
                     onOpenSettings: { SettingsWindowController.shared.show(tab: .recording) }
                 )
 
@@ -570,13 +692,41 @@ private struct TakeReviewView: View {
                         }.frame(maxHeight: 130)
                     }
                 }
-                HStack {
+                HStack(spacing: 8) {
                     Text("Start \(model.start, specifier: "%.1f")s")
-                    Slider(value: $model.start, in: 0...max(model.duration, 0.001))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 72, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { model.start },
+                            set: { model.updateStart($0, scrubPlayer: true) }
+                        ),
+                        in: 0...max(model.duration, 0.001)
+                    )
+                    Button("Set Here") { model.setStartToPlayhead() }
+                        .controlSize(.mini)
+                        .disabled(model.duration <= 0)
+                    Button("Show") { model.seek(to: model.start, pause: true) }
+                        .controlSize(.mini)
+                        .disabled(model.duration <= 0)
                 }
-                HStack {
+                HStack(spacing: 8) {
                     Text("End \(model.end, specifier: "%.1f")s")
-                    Slider(value: $model.end, in: 0...max(model.duration, 0.001))
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 72, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { model.end },
+                            set: { model.updateEnd($0, scrubPlayer: true) }
+                        ),
+                        in: 0...max(model.duration, 0.001)
+                    )
+                    Button("Set Here") { model.setEndToPlayhead() }
+                        .controlSize(.mini)
+                        .disabled(model.duration <= 0)
+                    Button("Show") { model.seek(to: model.end, pause: true) }
+                        .controlSize(.mini)
+                        .disabled(model.duration <= 0)
                 }
                 Text("Exports always create a new copy; the raw take is never overwritten.").font(.caption).foregroundStyle(.secondary)
                 HStack {

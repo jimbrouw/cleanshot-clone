@@ -153,6 +153,85 @@ public enum ReviewTakeVersionSelection: Hashable, Sendable {
     }
 }
 
+public enum HyperFramesFrameActionKind: String, CaseIterable, Identifiable, Codable, Sendable {
+    case comment = "comment"
+    case callout = "callout"
+    case zoom = "zoom"
+    case cutRange = "cut_range"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .comment: return "Comment / Note"
+        case .callout: return "Add Callout"
+        case .zoom: return "Add Zoom (1.35×)"
+        case .cutRange: return "Cut Start–End"
+        }
+    }
+
+    public var symbol: String {
+        switch self {
+        case .comment: return "text.bubble"
+        case .callout: return "tag"
+        case .zoom: return "plus.magnifyingglass"
+        case .cutRange: return "scissors"
+        }
+    }
+
+    public var placeholder: String {
+        switch self {
+        case .comment: return "Add revision note at this frame…"
+        case .callout: return "Callout text at this frame…"
+        case .zoom: return "Optional zoom note (defaults to 1.35× punch-in)…"
+        case .cutRange: return "Optional reason for cutting Start–End…"
+        }
+    }
+}
+
+public struct HyperFramesFrameMarker: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timeSeconds: Double
+    public let endSeconds: Double?
+    public let frame: Int
+    public let kind: HyperFramesFrameActionKind
+    public let text: String
+    public let createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        timeSeconds: Double,
+        endSeconds: Double? = nil,
+        frame: Int,
+        kind: HyperFramesFrameActionKind,
+        text: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.timeSeconds = timeSeconds
+        self.endSeconds = endSeconds
+        self.frame = frame
+        self.kind = kind
+        self.text = text
+        self.createdAt = createdAt
+    }
+
+    public static func formatTimecode(_ seconds: Double) -> String {
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let mins = Int(clamped) / 60
+        let secs = clamped - Double(mins * 60)
+        return String(format: "%02d:%04.1f", mins, secs)
+    }
+
+    public var badgeLabel: String {
+        let tc = Self.formatTimecode(timeSeconds)
+        if let endSeconds, kind == .cutRange {
+            return "\(tc)–\(Self.formatTimecode(endSeconds))"
+        }
+        return "\(tc) · f\(frame)"
+    }
+}
+
 public enum HyperFramesJobState: Equatable, Sendable {
     case idle
     case running(title: String, step: String, progress: Double)
@@ -187,6 +266,7 @@ public final class HyperFramesEditController: ObservableObject {
     @Published public private(set) var lastReviewCanvasURL: URL?
     @Published public private(set) var lastMCPPrompt: String?
     @Published public private(set) var lastRawTakeQAResult: (verdict: String, reportPath: String)?
+    @Published public private(set) var frameMarkers: [HyperFramesFrameMarker] = []
 
     /// Invoked whenever a version switch or newly rendered version changes the playback URL.
     public var onSelectPlaybackURL: ((URL) -> Void)?
@@ -221,6 +301,7 @@ public final class HyperFramesEditController: ObservableObject {
         if FileManager.default.fileExists(atPath: CatchEditEngine.stateFileURL(in: defaultProjectDir).path) {
             self.activeProjectDir = defaultProjectDir
         }
+        reloadFrameMarkers()
         reloadVersions()
     }
 
@@ -755,6 +836,187 @@ public final class HyperFramesEditController: ObservableObject {
             version: TakeEditedVersionRecord(version: versionID, mp4: newest.standardizedFileURL.path, notes: notes)
         )
         return saved
+    }
+
+    // MARK: - Frame-Accurate Comments & HyperFrames Actions
+
+    private var frameMarkersFileURL: URL {
+        let dir = activeProjectDir ?? CatchEditEngine.defaultProjectDirectory(for: bundle.primaryVideoURL)
+        return dir.appendingPathComponent("frame-markers.json")
+    }
+
+    public func reloadFrameMarkers() {
+        let url = frameMarkersFileURL
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let decoded = try? decoder.decode([HyperFramesFrameMarker].self, from: data) {
+            frameMarkers = decoded.sorted { $0.timeSeconds < $1.timeSeconds }
+        }
+    }
+
+    private func persistFrameMarkers() {
+        let url = frameMarkersFileURL
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(frameMarkers) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    public func removeFrameMarker(_ id: UUID) {
+        frameMarkers.removeAll { $0.id == id }
+        persistFrameMarkers()
+    }
+
+    @discardableResult
+    public func addFrameAction(
+        kind: HyperFramesFrameActionKind,
+        at timeSeconds: Double,
+        endTime: Double? = nil,
+        fps: Double = 30.0,
+        text: String
+    ) -> Task<HyperFramesFrameMarker?, Never> {
+        let task = Task { @MainActor [weak self] () -> HyperFramesFrameMarker? in
+            guard let self else { return nil }
+            return await self.performAddFrameAction(
+                kind: kind,
+                at: timeSeconds,
+                endTime: endTime,
+                fps: fps,
+                text: text
+            )
+        }
+        return task
+    }
+
+    @discardableResult
+    public func performAddFrameAction(
+        kind: HyperFramesFrameActionKind,
+        at timeSeconds: Double,
+        endTime: Double? = nil,
+        fps: Double = 30.0,
+        text: String
+    ) async -> HyperFramesFrameMarker? {
+        let safeFPS = max(1.0, fps.isFinite ? fps : 30.0)
+        let safeTime = max(0.0, timeSeconds.isFinite ? timeSeconds : 0.0)
+        let frameIndex = Int((safeTime * safeFPS).rounded())
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let effectiveText: String
+        switch kind {
+        case .comment:
+            guard !trimmedText.isEmpty else {
+                jobState = .failed("Enter a comment or note to attach at this frame.")
+                return nil
+            }
+            effectiveText = trimmedText
+        case .callout:
+            effectiveText = trimmedText.isEmpty ? "Key moment" : trimmedText
+        case .zoom:
+            effectiveText = trimmedText.isEmpty ? "1.35× punch-in" : trimmedText
+        case .cutRange:
+            effectiveText = trimmedText.isEmpty ? "Cut range" : trimmedText
+        }
+
+        let markerEnd: Double?
+        switch kind {
+        case .comment:
+            markerEnd = nil
+        case .callout:
+            markerEnd = safeTime + 2.5
+        case .zoom:
+            markerEnd = safeTime + 2.0
+        case .cutRange:
+            let resolvedEnd = endTime ?? (safeTime + 1.0)
+            guard resolvedEnd > safeTime + 0.05 else {
+                jobState = .failed("Set an End time after Start before cutting a range.")
+                return nil
+            }
+            markerEnd = resolvedEnd
+        }
+
+        let marker = HyperFramesFrameMarker(
+            timeSeconds: safeTime,
+            endSeconds: markerEnd,
+            frame: frameIndex,
+            kind: kind,
+            text: effectiveText
+        )
+
+        if kind == .comment {
+            let line = "[\(marker.badgeLabel)] \(effectiveText)"
+            if customInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                customInstructions = line
+            } else {
+                customInstructions += "\n" + line
+            }
+            frameMarkers.append(marker)
+            frameMarkers.sort { $0.timeSeconds < $1.timeSeconds }
+            persistFrameMarkers()
+            appendLog("Added frame comment: \(line)")
+            jobState = .completed("Saved comment at \(marker.badgeLabel)")
+            return marker
+        }
+
+        let engine = self.engine
+        let primaryURL = self.bundle.primaryVideoURL
+        do {
+            let projectDirPath: String = try await runBlocking {
+                let (state, _) = try engine.initEditProject(takeURL: primaryURL)
+                let projectDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+                let dur = max(state.sourceDuration, safeTime + 2.5)
+                switch kind {
+                case .comment:
+                    break
+                case .callout:
+                    let endVal = min(dur, safeTime + 2.5)
+                    _ = try engine.addCallout(
+                        projectDir: projectDir,
+                        callout: CatchCalloutOverlay(
+                            start: safeTime,
+                            end: max(safeTime + 0.25, endVal),
+                            text: effectiveText
+                        )
+                    )
+                case .zoom:
+                    let endVal = min(dur, safeTime + 2.0)
+                    _ = try engine.addZoom(
+                        projectDir: projectDir,
+                        zoom: CatchZoomEvent(
+                            start: safeTime,
+                            end: max(safeTime + 0.25, endVal),
+                            targetX: 0.5,
+                            targetY: 0.45,
+                            scale: 1.35
+                        )
+                    )
+                case .cutRange:
+                    let cutEnd = markerEnd ?? (safeTime + 1.0)
+                    _ = try engine.cutByTranscript(
+                        projectDir: projectDir,
+                        removeRanges: [(start: safeTime, end: cutEnd, reason: effectiveText)]
+                    )
+                }
+                return projectDir.path
+            }
+            activeProjectDir = URL(fileURLWithPath: projectDirPath, isDirectory: true)
+            frameMarkers.append(marker)
+            frameMarkers.sort { $0.timeSeconds < $1.timeSeconds }
+            persistFrameMarkers()
+            appendLog("Applied \(kind.title) at \(marker.badgeLabel): \(effectiveText)")
+            jobState = .completed("\(kind.title) added at \(marker.badgeLabel) — render via a preset or Agent to export.")
+            return marker
+        } catch {
+            appendLog("Frame action failed: \(error.localizedDescription)")
+            jobState = .failed(error.localizedDescription)
+            return nil
+        }
     }
 
     // MARK: - Open QA Report & Local Review Canvas
