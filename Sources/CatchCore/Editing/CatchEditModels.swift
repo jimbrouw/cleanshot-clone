@@ -444,6 +444,43 @@ public struct CatchEditStreamPaths: Codable, Equatable, Sendable {
     }
 }
 
+public struct CatchBrandOverlayConfig: Codable, Equatable, Sendable {
+    public var primaryColor: String
+    public var accentColor: String
+    public var textColor: String
+    public var hookHeadlineFontSize: Double
+    public var logoPath: String?
+    public var logoPosition: String
+    public var safeZoneTop: Double
+    public var safeZoneBottom: Double
+    public var safeZoneLeft: Double
+    public var safeZoneRight: Double
+
+    public init(
+        primaryColor: String = "#0D44E8",
+        accentColor: String = "#FACC15",
+        textColor: String = "#F8FAFC",
+        hookHeadlineFontSize: Double = 60,
+        logoPath: String? = nil,
+        logoPosition: String = "top_right",
+        safeZoneTop: Double = 0.14,
+        safeZoneBottom: Double = 0.26,
+        safeZoneLeft: Double = 0.06,
+        safeZoneRight: Double = 0.06
+    ) {
+        self.primaryColor = primaryColor
+        self.accentColor = accentColor
+        self.textColor = textColor
+        self.hookHeadlineFontSize = hookHeadlineFontSize
+        self.logoPath = logoPath
+        self.logoPosition = logoPosition
+        self.safeZoneTop = safeZoneTop
+        self.safeZoneBottom = safeZoneBottom
+        self.safeZoneLeft = safeZoneLeft
+        self.safeZoneRight = safeZoneRight
+    }
+}
+
 public struct CatchEditProjectState: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 1
 
@@ -466,6 +503,7 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
     public var motionGraphics: [CatchMotionGraphicScene]
     public var versions: [TakeEditedVersionRecord]
     public var brandKitID: String?
+    public var brandOverlay: CatchBrandOverlayConfig?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -489,6 +527,7 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
         motionGraphics: [CatchMotionGraphicScene] = [],
         versions: [TakeEditedVersionRecord] = [],
         brandKitID: String? = nil,
+        brandOverlay: CatchBrandOverlayConfig? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -511,6 +550,7 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
         self.motionGraphics = motionGraphics
         self.versions = versions
         self.brandKitID = brandKitID
+        self.brandOverlay = brandOverlay
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

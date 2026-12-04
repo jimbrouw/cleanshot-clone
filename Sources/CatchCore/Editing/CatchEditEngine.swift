@@ -437,6 +437,7 @@ public final class CatchEditEngine: @unchecked Sendable {
         shadow: Bool? = nil,
         aspectRatio: String? = nil,
         defaultLayout: String? = nil,
+        cropMode: String? = nil,
         segments: [CatchLayoutSegment]? = nil
     ) throws -> CatchEditProjectState {
         var state = try loadState(in: projectDir)
@@ -454,6 +455,12 @@ public final class CatchEditEngine: @unchecked Sendable {
                 throw CatchEditError.invalidArguments("Unsupported default_layout '\(defaultLayout)'.")
             }
             state.framing.defaultLayout = defaultLayout
+        }
+        if let cropMode {
+            guard CatchFramingConfig.validCropModes.contains(cropMode) else {
+                throw CatchEditError.invalidArguments("Unsupported crop_mode '\(cropMode)'. Use zoom_to_speaker, blur_pad, or center_fill.")
+            }
+            state.framing.cropMode = cropMode
         }
         if let background { state.framing.background = background }
         if let padding {
@@ -482,6 +489,53 @@ public final class CatchEditEngine: @unchecked Sendable {
             state.layoutSegments = segments.sorted { $0.start < $1.start }
         }
 
+        state.updatedAt = Date()
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try saveState(state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+        return state
+    }
+
+    public func applyBrandKit(
+        _ kit: BrandKit,
+        projectDir: URL,
+        aspectRatio: String? = nil,
+        cropMode: String? = nil
+    ) throws -> CatchEditProjectState {
+        var state = try loadState(in: projectDir)
+        let ratio = aspectRatio ?? kit.defaultAspectRatio
+        guard CatchFramingConfig.validAspectRatios.contains(ratio) else {
+            throw CatchEditError.invalidArguments("Unsupported aspect_ratio '\(ratio)'.")
+        }
+        let resolvedCrop = cropMode ?? kit.cropMode
+        guard CatchFramingConfig.validCropModes.contains(resolvedCrop) else {
+            throw CatchEditError.invalidArguments("Unsupported crop_mode '\(resolvedCrop)'.")
+        }
+
+        let dims = Self.dimensions(forAspectRatio: ratio)
+        let safeZone = kit.safeZone(for: ratio)
+        state.brandKitID = kit.slug
+        state.width = dims.width
+        state.height = dims.height
+        state.framing.aspectRatio = ratio
+        state.framing.cropMode = resolvedCrop
+        state.framing.background = kit.background
+        state.framing.padding = kit.padding
+        state.framing.cornerRadius = kit.cornerRadius
+        state.framing.shadow = kit.shadow
+        state.captions = kit.captionConfig
+        state.brandOverlay = CatchBrandOverlayConfig(
+            primaryColor: kit.primaryColor,
+            accentColor: kit.accentColor,
+            textColor: kit.textColor,
+            hookHeadlineFontSize: kit.hookHeadlineFontSize,
+            logoPath: kit.logoPath,
+            logoPosition: kit.logoPosition,
+            safeZoneTop: safeZone.top,
+            safeZoneBottom: safeZone.bottom,
+            safeZoneLeft: safeZone.left,
+            safeZoneRight: safeZone.right
+        )
         state.updatedAt = Date()
         let edl = try loadOrCreateEDL(state: state, in: projectDir)
         try saveState(state, in: projectDir)
@@ -1115,8 +1169,10 @@ public final class CatchEditEngine: @unchecked Sendable {
                 "corner_radius": state.framing.cornerRadius,
                 "shadow": state.framing.shadow,
                 "aspect_ratio": state.framing.aspectRatio,
-                "default_layout": state.framing.defaultLayout
+                "default_layout": state.framing.defaultLayout,
+                "crop_mode": state.framing.cropMode ?? "center_fill"
             ],
+            "brand_kit_id": state.brandKitID ?? "",
             "layout_segments_count": state.layoutSegments.count,
             "zooms_count": state.zooms.count,
             "callouts_count": state.callouts.count,
@@ -1270,6 +1326,47 @@ public final class CatchEditEngine: @unchecked Sendable {
             "<audio id=\"stream-audio\" src=\"\(Self.escapeHTML($0))\" data-start=\"0\" data-duration=\"\(durStr)\" data-track-index=\"10\" data-volume=\"1\"></audio>"
         } ?? ""
 
+        let effectiveCropMode = state.framing.cropMode ?? "center_fill"
+        let backdropSourceRel = stagedMedia.screenRel ?? stagedMedia.cameraRel
+        let backdropTag: String = (effectiveCropMode == "blur_pad" && backdropSourceRel != nil)
+            ? "<video id=\"stream-backdrop\" data-track=\"backdrop\" src=\"\(Self.escapeHTML(backdropSourceRel!))\" muted playsinline data-start=\"0\" data-duration=\"\(durStr)\" data-track-index=\"0\"></video>"
+            : ""
+
+        // Stage optional Brand Kit logo watermark inside composition/media/
+        var logoTag = ""
+        if let rawLogoPath = state.brandOverlay?.logoPath,
+           !rawLogoPath.isEmpty,
+           FileManager.default.fileExists(atPath: rawLogoPath) {
+            let logoSrc = URL(fileURLWithPath: rawLogoPath)
+            let ext = logoSrc.pathExtension.isEmpty ? "png" : logoSrc.pathExtension
+            let mediaDir = compDir.appendingPathComponent("media", isDirectory: true)
+            try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
+            let logoDest = mediaDir.appendingPathComponent("brand-logo.\(ext)")
+            try? FileManager.default.removeItem(at: logoDest)
+            if (try? FileManager.default.copyItem(at: logoSrc, to: logoDest)) != nil {
+                let pos = state.brandOverlay?.logoPosition ?? "top_right"
+                logoTag = "<img id=\"brand-logo\" class=\"brand-logo pos-\(Self.escapeHTML(pos))\" src=\"media/brand-logo.\(Self.escapeHTML(ext))\" alt=\"Brand Logo\" />"
+            }
+        }
+
+        let safeTopPct = Int(((state.brandOverlay?.safeZoneTop ?? (state.framing.aspectRatio == "9:16" ? 0.14 : 0.06)) * 100.0).rounded())
+        let safeBottomPct = Int(((state.brandOverlay?.safeZoneBottom ?? (state.framing.aspectRatio == "9:16" ? 0.26 : 0.07)) * 100.0).rounded())
+        let safeSidePct = Int(((state.brandOverlay?.safeZoneLeft ?? 0.06) * 100.0).rounded())
+        let captionBottomCSS: String
+        switch state.captions.position {
+        case "top":
+            captionBottomCSS = "top: \(max(7, safeTopPct + 2))%;"
+        case "center":
+            captionBottomCSS = "top: 50%; transform: translateY(-50%);"
+        default:
+            captionBottomCSS = state.framing.aspectRatio == "9:16"
+                ? "bottom: \(max(12, safeBottomPct + 2))%;"
+                : "bottom: 7%;"
+        }
+        let brandPrimary = Self.escapeHTML(state.brandOverlay?.primaryColor ?? "#0D44E8")
+        let brandText = Self.escapeHTML(state.brandOverlay?.textColor ?? "#FFFFFF")
+        let hookFontSize = Int((state.brandOverlay?.hookHeadlineFontSize ?? 56).rounded())
+
         let compID = Self.escapeHTML(state.takeID)
         let html = """
         <!doctype html>
@@ -1284,8 +1381,14 @@ public final class CatchEditEngine: @unchecked Sendable {
             .media-frame { position: relative; width: 100%; height: 100%; border-radius: \(state.framing.cornerRadius)px; overflow: hidden; box-shadow: \(shadowCSS); background: #05070c; }
             .media-zoom-layer { position: relative; width: 100%; height: 100%; transform-origin: 50% 50%; will-change: transform; }
             video { width: 100%; height: 100%; object-fit: cover; display: block; }
-            #stream-screen { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+            #stream-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; filter: blur(26px) brightness(0.55) saturate(1.15); transform: scale(1.12); z-index: 0; }
+            #stream-screen { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 2; }
             #stream-camera { position: absolute; right: 28px; bottom: 28px; width: 22%; height: auto; aspect-ratio: 16 / 9; border-radius: 18px; border: 3px solid rgba(255,255,255,0.32); box-shadow: 0 12px 32px rgba(0,0,0,0.45); object-fit: cover; z-index: 3; }
+            #stage[data-crop-mode="zoom_to_speaker"] #stream-screen,
+            #stage[data-crop-mode="zoom_to_speaker"][data-layout="camera_only"] #stream-camera { object-fit: cover; object-position: 50% 35%; transform: scale(1.06); }
+            #stage[data-crop-mode="blur_pad"] #stream-screen,
+            #stage[data-crop-mode="blur_pad"][data-layout="camera_only"] #stream-camera { object-fit: contain; width: 100%; height: 100%; background: transparent; filter: drop-shadow(0 20px 44px rgba(0,0,0,0.6)); }
+            #stage[data-crop-mode="center_fill"] #stream-screen { object-fit: cover; object-position: 50% 50%; }
             #stage[data-layout="screen_only"] #stream-camera { opacity: 0; visibility: hidden; }
             #stage[data-layout="camera_only"] #stream-screen { opacity: 0; visibility: hidden; }
             #stage[data-layout="camera_only"] #stream-camera { inset: 0; right: auto; bottom: auto; width: 100%; height: 100%; aspect-ratio: auto; border: none; border-radius: 0; box-shadow: none; }
@@ -1293,12 +1396,18 @@ public final class CatchEditEngine: @unchecked Sendable {
             #stage[data-layout="split_horizontal"] #stream-camera { left: 66%; right: 0; top: 0; bottom: 0; width: 34%; height: 100%; aspect-ratio: auto; border: none; border-left: 3px solid rgba(255,255,255,0.22); border-radius: 0; box-shadow: none; }
             #stage[data-layout="split_vertical"] #stream-screen { height: 60%; top: 0; bottom: auto; }
             #stage[data-layout="split_vertical"] #stream-camera { left: 0; right: 0; top: 60%; bottom: 0; width: 100%; height: 40%; aspect-ratio: auto; border: none; border-top: 3px solid rgba(255,255,255,0.22); border-radius: 0; box-shadow: none; }
-            .catch-callout { position: absolute; transform: translate(-50%, -50%); background: var(--accent, #0D44E8); color: #fff; padding: 10px 18px; border-radius: 999px; font-weight: 700; font-size: 28px; box-shadow: 0 10px 28px rgba(0,0,0,0.35); opacity: 0; visibility: hidden; z-index: 12; }
-            .catch-mg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #fff; padding: 48px; opacity: 0; visibility: hidden; z-index: 20; }
+            .brand-logo { position: absolute; max-width: 140px; max-height: 72px; object-fit: contain; z-index: 16; filter: drop-shadow(0 4px 14px rgba(0,0,0,0.5)); }
+            .brand-logo.pos-top_right { top: \(max(4, safeTopPct))%; right: \(max(4, safeSidePct))%; }
+            .brand-logo.pos-top_left { top: \(max(4, safeTopPct))%; left: \(max(4, safeSidePct))%; }
+            .brand-logo.pos-bottom_right { bottom: \(max(6, safeBottomPct))%; right: \(max(4, safeSidePct))%; }
+            .brand-logo.pos-bottom_left { bottom: \(max(6, safeBottomPct))%; left: \(max(4, safeSidePct))%; }
+            .catch-callout { position: absolute; transform: translate(-50%, -50%); background: var(--accent, \(brandPrimary)); color: \(brandText); padding: 12px 22px; border-radius: 999px; font-weight: 800; font-size: 30px; max-width: 86%; text-align: center; box-shadow: 0 10px 28px rgba(0,0,0,0.42); opacity: 0; visibility: hidden; z-index: 12; }
+            .catch-callout.style-card { border-radius: 18px; padding: 18px 28px; font-size: \(min(64, max(32, hookFontSize)))px; line-height: 1.15; border: 2px solid rgba(255,255,255,0.22); }
+            .catch-mg { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: \(brandText); padding: 48px; opacity: 0; visibility: hidden; z-index: 20; }
             .catch-mg.takeover { background: \(bgCSS); }
-            .catch-mg h1 { font-size: 64px; margin: 0 0 14px; }
+            .catch-mg h1 { font-size: \(hookFontSize)px; margin: 0 0 14px; }
             .catch-mg p { font-size: 32px; margin: 0; opacity: 0.85; }
-            #captions { position: absolute; left: 8%; right: 8%; text-align: center; font-size: \(state.captions.fontSize)px; font-weight: 800; line-height: 1.2; color: #fff; z-index: 15; pointer-events: none; \(state.captions.position == "top" ? "top: 7%;" : (state.captions.position == "center" ? "top: 50%; transform: translateY(-50%);" : "bottom: 7%;")) }
+            #captions { position: absolute; left: \(max(6, safeSidePct))%; right: \(max(6, safeSidePct))%; text-align: center; font-size: \(state.captions.fontSize)px; font-weight: 800; line-height: 1.2; color: \(brandText); z-index: 15; pointer-events: none; \(captionBottomCSS) }
             .caption-pill { display: inline-block; padding: 10px 20px; border-radius: 14px; background: rgba(6, 10, 20, 0.78); box-shadow: 0 8px 28px rgba(0,0,0,0.45); text-shadow: 0 2px 8px rgba(0,0,0,0.7); }
             .caption-word { display: inline-block; margin: 0 0.14em; color: rgba(255,255,255,0.88); }
             .caption-word.active { color: \(Self.escapeHTML(state.captions.highlightColor)); transform: scale(1.04); }
@@ -1306,14 +1415,16 @@ public final class CatchEditEngine: @unchecked Sendable {
           </style>
         </head>
         <body>
-          <div id="stage" data-composition-id="\(compID)" data-start="0" data-duration="\(durStr)" data-fps="\(state.fps)" data-width="\(state.width)" data-height="\(state.height)" data-default-layout="\(Self.escapeHTML(state.framing.defaultLayout))" data-layout="\(Self.escapeHTML(state.framing.defaultLayout))">
+          <div id="stage" data-composition-id="\(compID)" data-start="0" data-duration="\(durStr)" data-fps="\(state.fps)" data-width="\(state.width)" data-height="\(state.height)" data-default-layout="\(Self.escapeHTML(state.framing.defaultLayout))" data-layout="\(Self.escapeHTML(state.framing.defaultLayout))" data-crop-mode="\(Self.escapeHTML(effectiveCropMode))">
             <div class="media-frame">
               <div class="media-zoom-layer" id="media-zoom-layer">
+                \(backdropTag)
                 \(screenTag)
                 \(cameraTag)
               </div>
             </div>
             \(audioTag)
+            \(logoTag)
             \(overlayHTML)
             \(state.captions.enabled ? "<div id=\"captions\" data-style=\"\(Self.escapeHTML(state.captions.style))\" data-highlight=\"\(Self.escapeHTML(state.captions.highlightColor))\" data-track-index=\"5\"></div>" : "")
           </div>
@@ -1379,7 +1490,9 @@ public final class CatchEditEngine: @unchecked Sendable {
                       factor = easeInOut((zm.end - currentTime) / easeOut);
                     }
                     var scale = 1 + ((zm.scale || 1.35) - 1) * factor;
-                    origin = ((zm.x || 0.5) * 100).toFixed(2) + "% " + ((zm.y || 0.5) * 100).toFixed(2) + "%";
+                    var zx = zm.targetX != null ? zm.targetX : (zm.x != null ? zm.x : 0.5);
+                    var zy = zm.targetY != null ? zm.targetY : (zm.y != null ? zm.y : 0.5);
+                    origin = (zx * 100).toFixed(2) + "% " + (zy * 100).toFixed(2) + "%";
                     transform = "scale(" + scale.toFixed(4) + ")";
                     break;
                   }
@@ -1421,7 +1534,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                         if (currentTime >= wd.start && currentTime <= wd.end + 0.04) cls += " active";
                         else if (currentTime > wd.end) cls += " spoken";
                       }
-                      var safe = String(wd.word || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                      var safe = String(wd.text || wd.word || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
                       html += '<span class="' + cls + '">' + safe + "</span>";
                     }
                     html += "</span>";
