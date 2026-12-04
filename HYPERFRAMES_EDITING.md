@@ -74,7 +74,7 @@ Catch's `LocalMacVideoEditingRuntime` automatically discovers Homebrew (`/opt/ho
 ```
 
 **Security boundary (Read/Edit vs. Capture):**
-- Without `CATCH_CAPTURE_KEY`, the MCP server exposes **22 non-destructive editing, Brand Kit, and Podcast-to-Clips tools** (`list_takes`, `selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript`, `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`, `import_media`, `list_brand_kits`, `save_brand_kit`, `score_episode_moments`, `update_clip_plan`, `render_clip_batch`, `export_clip_deliverables`).
+- Without `CATCH_CAPTURE_KEY`, the MCP server exposes **23 non-destructive editing, Brand Kit, and Podcast-to-Clips tools** (`list_takes`, `selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript`, `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`, `import_media`, `import_brand_folder`, `list_brand_kits`, `save_brand_kit`, `score_episode_moments`, `update_clip_plan`, `render_clip_batch`, `export_clip_deliverables`).
 - To additionally expose live capture controls (`load_script`, `screenshot`, `start`, `pause`, `resume`, `stop`, `status`), pass the key shown in Catch Settings via the `CATCH_CAPTURE_KEY` environment variable in your MCP client config.
 
 ---
@@ -107,7 +107,8 @@ Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v
 1. **Non-Destructive External Import (`File -> Import Video / Episode…`, `⌘I` or `import_media`):**
    - References source files **in place** (never copies or overwrites large multi-GB episode/ProRes files).
    - Probes streams via AVFoundation / `ffprobe`, writes `<Name>.handoff.json` v2 with `TakeMediaStamp` immutability tracking, registers the episode in `HistoryStore`, and optionally attaches an existing `.srt`, `.vtt`, `.txt`, or Whisper `.json` transcript into `<Name>.catch-edit/`.
-2. **Reusable Brand Kits & "No Brand, No Edit" Safeguard:**
+2. **Reusable Brand Kits, Auto-Import from Brand Folder & "No Brand, No Edit" Safeguard:**
+   - **Auto-learn from any folder (`File -> Import Brand Folder…`, Review Take -> `Import Brand Folder…`, or `import_brand_folder`):** Scans a local folder of brand assets offline—detecting custom `.ttf`/`.otf`/`.woff2` fonts via CoreText (auto-loaded via `@font-face` without Font Book), logos (`.svg`/`.png`), `#HEX` brand colors from PDF/MD/TXT/CSS brand guides and logo pixels, intro/outro video stings (auto-stitched onto clips when set), music beds, and SFX folders—then shows a 1-screen confirmation sheet before saving and opening the live preview.
    - Stored as open JSON files in `~/Library/Application Support/Catch/BrandKits/<slug>.json` (exportable/importable for shared client folders).
    - Stores palette, background gradient/solid, typography, karaoke caption config, `9:16` / `1:1` / `16:9` / `4:5` safe zones (default `9:16`: top `14%`, bottom `26%`), `cropMode` (`zoom_to_speaker` | `blur_pad` | `center_fill`), optional logo watermark, intro/outro, optional local music bed with FFmpeg sidechain ducking (`-18 dB` default), and `datedRules` for revision learnings.
    - Generates a self-contained **one-page HTML Brand Preview** (`Preview Brand Kit`) showing swatches, typography, sample hook card, sample karaoke caption, safe-zone overlay, and dated rules.
@@ -120,7 +121,7 @@ Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v
 
 ---
 
-## 3. Available Catch Studio MCP Tools (29 Tools)
+## 3. Available Catch Studio MCP Tools (30 Tools)
 
 ### Recording & Status (Capture tools require `CATCH_CAPTURE_KEY`)
 - `status` — Get Studio state and any recording error.
@@ -149,6 +150,7 @@ Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v
 
 ### External Media Import, Brand Kits & 9:16 Podcast-to-Clips
 - `import_media` — Non-destructively register a local video/audio episode in place (`.handoff.json` v2 + `HistoryStore` + optional `.srt`/`.vtt`/`.txt`/Whisper `.json` transcript).
+- `import_brand_folder` — Offline-scan a local folder of logos, custom fonts (`.ttf`/`.otf`/`.woff2`), PDF/text brand guides, intro/outro stings, music beds, and SFX to auto-build a Brand Kit + one-page HTML preview.
 - `list_brand_kits` — List saved local Brand Kit JSON files.
 - `save_brand_kit` — Create/update a Brand Kit JSON (palette, typography, captions, crop mode, safe zones, local assets, `dated_rules` / `append_rule`) and generate its one-page HTML specimen preview.
 - `score_episode_moments` — Score a transcribed episode offline into ranked, non-overlapping, waveform-snapped clip candidates (`clips-plan.json`).

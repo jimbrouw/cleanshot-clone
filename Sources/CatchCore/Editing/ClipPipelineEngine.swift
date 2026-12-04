@@ -629,6 +629,20 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             dryRun: false
         )
 
+        // 4b. Optionally stitch Brand Kit intro / outro video stings onto the rendered MP4
+        let renderedMP4Path = renderResult.outputMP4Path
+        var finalDuration = renderResult.durationSeconds ?? clipDuration
+        if let stitchedDur = stitchBrandStingsIfConfigured(
+            mainVideoPath: renderedMP4Path,
+            introPath: brandKit.introPath,
+            outroPath: brandKit.outroPath,
+            width: dims.0,
+            height: dims.1,
+            fps: episodeState.fps
+        ) {
+            finalDuration = stitchedDur
+        }
+
         // 5. Run automated QA (Layer 1 Technical + Layer 2 Transcript)
         var qaVerdict = "NOT_CHECKED"
         var qaReportPath: String? = nil
@@ -657,8 +671,8 @@ public final class ClipPipelineEngine: @unchecked Sendable {
 
         // 6. Extract per-card / hook / caption verification PNG stills
         let stillPaths = extractVerificationStills(
-            renderedMP4Path: renderResult.outputMP4Path,
-            duration: renderResult.durationSeconds ?? clipDuration,
+            renderedMP4Path: renderedMP4Path,
+            duration: finalDuration,
             inspectDir: inspectDir
         )
 
@@ -669,7 +683,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             hookText: clip.hookText,
             aspectRatio: aspectRatio,
             cropMode: effectiveCrop,
-            mp4Path: renderResult.outputMP4Path,
+            mp4Path: renderedMP4Path,
             srtPath: srtURL.path,
             vttPath: vttURL.path,
             qaVerdict: qaVerdict,
@@ -678,7 +692,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             blockedByQA: blocked,
             sourceStart: clipStart,
             sourceEnd: clipEnd,
-            durationSeconds: renderResult.durationSeconds ?? clipDuration,
+            durationSeconds: finalDuration,
             tightBoundaryWarning: clip.tightBoundaryWarning,
             errorMessage: errorMessage
         )
@@ -1290,6 +1304,91 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         guard let proc, proc.exitCode == 0, FileManager.default.fileExists(atPath: destinationURL.path) else {
             let detail = proc?.combinedOutput.prefix(500) ?? "ffmpeg failed to launch"
             throw ClipPipelineError.commandFailed("Failed to extract clip segment: \(detail)")
+        }
+    }
+
+    private func stitchBrandStingsIfConfigured(
+        mainVideoPath: String,
+        introPath: String?,
+        outroPath: String?,
+        width: Int,
+        height: Int,
+        fps: Double
+    ) -> Double? {
+        let validIntro = introPath.flatMap { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        let validOutro = outroPath.flatMap { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) ? $0 : nil }
+        guard validIntro != nil || validOutro != nil else { return nil }
+
+        let ffmpeg = runtime.resolve(.ffmpeg)
+        guard ffmpeg.isAvailable, let ffmpegPath = ffmpeg.path else { return nil }
+
+        var segmentPaths: [String] = []
+        if let validIntro { segmentPaths.append(validIntro) }
+        segmentPaths.append(mainVideoPath)
+        if let validOutro { segmentPaths.append(validOutro) }
+
+        let fpsInt = max(1, Int(fps.rounded()))
+        var args: [String] = ["-y", "-hide_banner", "-loglevel", "error"]
+        var filterParts: [String] = []
+        var concatInputs: [String] = []
+        var inputIdx = 0
+
+        for (segIdx, segPath) in segmentPaths.enumerated() {
+            let url = URL(fileURLWithPath: segPath)
+            let asset = AVURLAsset(url: url)
+            let hasAudio = !asset.tracks(withMediaType: .audio).isEmpty
+            let dur = max(0.2, CMTimeGetSeconds(asset.duration))
+            args.append(contentsOf: ["-i", segPath])
+            let vIdx = inputIdx
+            inputIdx += 1
+
+            filterParts.append("[\(vIdx):v]scale=\(width):\(height):force_original_aspect_ratio=decrease,pad=\(width):\(height):(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=\(fpsInt),format=yuv420p[v\(segIdx)]")
+            if hasAudio {
+                filterParts.append("[\(vIdx):a]aformat=sample_rates=48000:channel_layouts=stereo[a\(segIdx)]")
+            } else {
+                args.append(contentsOf: ["-f", "lavfi", "-t", String(format: "%.3f", dur), "-i", "anullsrc=r=48000:cl=stereo"])
+                let sIdx = inputIdx
+                inputIdx += 1
+                filterParts.append("[\(sIdx):a]aformat=sample_rates=48000:channel_layouts=stereo[a\(segIdx)]")
+            }
+            concatInputs.append("[v\(segIdx)][a\(segIdx)]")
+        }
+
+        filterParts.append("\(concatInputs.joined())concat=n=\(segmentPaths.count):v=1:a=1[outv][outa]")
+
+        let mainURL = URL(fileURLWithPath: mainVideoPath)
+        let tempOut = mainURL.deletingLastPathComponent().appendingPathComponent(".stitched-\(mainURL.lastPathComponent)")
+        try? FileManager.default.removeItem(at: tempOut)
+
+        args.append(contentsOf: [
+            "-filter_complex", filterParts.joined(separator: ";"),
+            "-map", "[outv]", "-map", "[outa]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-g", String(fpsInt), "-keyint_min", String(fpsInt), "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            tempOut.path
+        ])
+
+        guard let proc = executor.execute(
+            executable: ffmpegPath,
+            arguments: args,
+            workingDirectory: nil,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 180
+        ), proc.exitCode == 0, FileManager.default.fileExists(atPath: tempOut.path) else {
+            try? FileManager.default.removeItem(at: tempOut)
+            return nil
+        }
+
+        do {
+            try FileManager.default.removeItem(at: mainURL)
+            try FileManager.default.moveItem(at: tempOut, to: mainURL)
+            let newAsset = AVURLAsset(url: mainURL)
+            let newDur = CMTimeGetSeconds(newAsset.duration)
+            return (newDur.isFinite && newDur > 0) ? newDur : nil
+        } catch {
+            try? FileManager.default.removeItem(at: tempOut)
+            return nil
         }
     }
 

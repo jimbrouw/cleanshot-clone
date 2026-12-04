@@ -19,6 +19,8 @@ struct HyperFramesReviewPanelView: View {
     @State private var selectedBrandKitSlug: String = ""
     @State private var showingPodcastClipsSheet = false
     @State private var podcastClipsModel: PodcastClipsSheetModel?
+    @State private var pendingBrandFolderScan: BrandFolderScanResult?
+    @State private var showingBrandFolderSheet = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -50,6 +52,14 @@ struct HyperFramesReviewPanelView: View {
         .sheet(isPresented: $showingPodcastClipsSheet) {
             if let sheetModel = podcastClipsModel {
                 PodcastClipsSheetView(model: sheetModel)
+            }
+        }
+        .sheet(isPresented: $showingBrandFolderSheet) {
+            if let scan = pendingBrandFolderScan {
+                BrandFolderImportSheetView(scan: scan, brandKitStore: .shared) { savedKit in
+                    refreshBrandKits()
+                    selectedBrandKitSlug = savedKit.slug
+                }
             }
         }
     }
@@ -369,6 +379,12 @@ struct HyperFramesReviewPanelView: View {
             .controlSize(.small)
             .disabled(selectedBrandKitSlug.isEmpty)
 
+            Button("Import Brand Folder…") {
+                chooseBrandFolderToImport()
+            }
+            .controlSize(.small)
+            .help("Scan a folder of logos, fonts, stings, music & SFX to build a Brand Kit automatically")
+
             Spacer()
 
             Button {
@@ -394,6 +410,20 @@ struct HyperFramesReviewPanelView: View {
         brandKits = kits
         if selectedBrandKitSlug.isEmpty || !kits.contains(where: { $0.slug == selectedBrandKitSlug }) {
             selectedBrandKitSlug = kits.first?.slug ?? ""
+        }
+    }
+
+    private func chooseBrandFolderToImport() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Brand Folder"
+        panel.message = "Select a folder containing your logos, fonts, stings, music, SFX, or brand guide."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        if let scan = try? BrandFolderImporter.scanFolder(at: folderURL) {
+            pendingBrandFolderScan = scan
+            showingBrandFolderSheet = true
         }
     }
 

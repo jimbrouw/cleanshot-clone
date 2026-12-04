@@ -2,6 +2,7 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import Foundation
+import ImageIO
 import XCTest
 @testable import CatchCore
 
@@ -893,5 +894,164 @@ final class PodcastClipsPipelineTests: XCTestCase {
 
         // Verify source file byte-for-byte untouched
         XCTAssertEqual(try Data(contentsOf: episodeURL), rawEpisodeBefore)
+    }
+
+    // MARK: - Brand Folder Auto-Import Tests
+
+    private func writeSolidPNG(to url: URL, r: UInt8, g: UInt8, b: UInt8, size: Int = 64) throws {
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            bytes[i] = r
+            bytes[i + 1] = g
+            bytes[i + 2] = b
+            bytes[i + 3] = 255
+        }
+        let provider = CGDataProvider(data: Data(bytes) as CFData)!
+        let cg = CGImage(
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+        let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cg, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+    }
+
+    func testBrandFolderImporterDetectsLogosFontsColorsStingsMusicAndSFX() async throws {
+        let root = try makeTempDir("brand-folder-import")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let brandFolder = root.appendingPathComponent("Acme Podcast Brand Assets", isDirectory: true)
+        let logosDir = brandFolder.appendingPathComponent("Logos", isDirectory: true)
+        let fontsDir = brandFolder.appendingPathComponent("Fonts", isDirectory: true)
+        let stingsDir = brandFolder.appendingPathComponent("Stings", isDirectory: true)
+        let sfxDir = brandFolder.appendingPathComponent("SFX", isDirectory: true)
+        let musicDir = brandFolder.appendingPathComponent("Music", isDirectory: true)
+        for dir in [logosDir, fontsDir, stingsDir, sfxDir, musicDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        // 1. Logo PNG + brand guidelines markdown with hex colors
+        let logoURL = logosDir.appendingPathComponent("acme-logo-white.png")
+        try writeSolidPNG(to: logoURL, r: 220, g: 38, b: 38) // Vibrant red
+
+        let guideURL = brandFolder.appendingPathComponent("brand-guidelines.md")
+        try """
+        # Brand Palette
+        Primary: #E11D48
+        Accent: #22D3EE
+        Dark Background: #090D16
+        """.write(to: guideURL, atomically: true, encoding: .utf8)
+
+        // 2. Custom font file stub (.woff2 falls back cleanly to filename stem)
+        let fontURL = fontsDir.appendingPathComponent("SpaceGrotesk-Bold.woff2")
+        try Data("woff2-stub".utf8).write(to: fontURL)
+
+        // 3. Intro & Outro video stings
+        let introURL = stingsDir.appendingPathComponent("show-intro-sting.mp4")
+        let outroURL = stingsDir.appendingPathComponent("show-outro-endcard.mp4")
+        try await writeSyntheticMP4(to: introURL, width: 320, height: 180, durationSeconds: 1.5)
+        try await writeSyntheticMP4(to: outroURL, width: 320, height: 180, durationSeconds: 2.0)
+
+        // 4. Music bed + SFX (generate real WAVs via ffmpeg if present, else verify filename classification)
+        let musicURL = musicDir.appendingPathComponent("main-theme-music-bed.wav")
+        let sfxURL = sfxDir.appendingPathComponent("whoosh-transition-sfx.wav")
+        let runtime = LocalMacVideoEditingRuntime()
+        if let ffmpeg = runtime.resolve(.ffmpeg).path, runtime.resolve(.ffmpeg).isAvailable {
+            let exec = ProcessEditCommandExecutor()
+            _ = exec.execute(executable: ffmpeg, arguments: ["-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=20", "-c:a", "pcm_s16le", musicURL.path], workingDirectory: nil, environment: runtime.subprocessEnvironment(), timeoutSeconds: 15)
+            _ = exec.execute(executable: ffmpeg, arguments: ["-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=1", "-c:a", "pcm_s16le", sfxURL.path], workingDirectory: nil, environment: runtime.subprocessEnvironment(), timeoutSeconds: 15)
+        } else {
+            try Data("wav".utf8).write(to: musicURL)
+            try Data("wav".utf8).write(to: sfxURL)
+        }
+
+        // Scan folder offline
+        let scan = try BrandFolderImporter.scanFolder(at: brandFolder)
+        XCTAssertEqual(scan.suggestedName, "Acme Podcast")
+        XCTAssertEqual(scan.fonts.count, 1)
+        XCTAssertEqual(scan.fonts.first?.familyName, "SpaceGrotesk")
+        XCTAssertEqual(scan.logoCandidates.first?.fileName, "acme-logo-white.png")
+        XCTAssertEqual(scan.introCandidates.first?.fileName, "show-intro-sting.mp4")
+        XCTAssertEqual(scan.outroCandidates.first?.fileName, "show-outro-endcard.mp4")
+        XCTAssertEqual(scan.musicBedCandidates.first?.fileName, "main-theme-music-bed.wav")
+        XCTAssertEqual(scan.sfxFiles.first?.fileName, "whoosh-transition-sfx.wav")
+        XCTAssertEqual(scan.sfxLibraryDir, sfxDir.standardizedFileURL.path)
+        XCTAssertTrue(scan.extractedHexColors.contains("#E11D48"))
+        XCTAssertTrue(scan.extractedHexColors.contains("#22D3EE"))
+
+        // Save kit & verify Preview HTML embeds real logo + @font-face custom font
+        let store = BrandKitStore(directory: root.appendingPathComponent("BrandKits", isDirectory: true))
+        let saved = try store.saveKit(scan.suggestedKit)
+        let previewHTML = try String(contentsOf: saved.previewHTMLURL, encoding: .utf8)
+        XCTAssertTrue(previewHTML.contains("@font-face"))
+        XCTAssertTrue(previewHTML.contains("SpaceGrotesk-Bold.woff2"))
+        XCTAssertTrue(previewHTML.contains("class=\"header-logo\""))
+        XCTAssertTrue(previewHTML.contains("show-intro-sting.mp4"))
+
+        // Apply Brand Kit to a HyperFrames project and verify @font-face is staged into composition/index.html
+        let episodeURL = root.appendingPathComponent("Episode.mp4")
+        try await writeSyntheticMP4(to: episodeURL, width: 320, height: 180, durationSeconds: 2.0)
+        let engine = CatchEditEngine()
+        let (state, _) = try engine.initEditProject(takeURL: episodeURL)
+        let projDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+        _ = try engine.applyBrandKit(saved.kit, projectDir: projDir, aspectRatio: "9:16", cropMode: "blur_pad")
+
+        let compHTML = try String(contentsOf: CatchEditEngine.compositionDirURL(in: projDir).appendingPathComponent("index.html"), encoding: .utf8)
+        XCTAssertTrue(compHTML.contains("@font-face"))
+        XCTAssertTrue(compHTML.contains("media/fonts/SpaceGrotesk-Bold.woff2"))
+        XCTAssertTrue(compHTML.contains("id=\"brand-logo\""))
+    }
+
+    @MainActor
+    func testImportBrandFolderMCPToolAndMainMenu() async throws {
+        let menu = CatchAppRunner.shared.buildMainMenu()
+        let fileMenu = menu.item(withTitle: "File")?.submenu
+        XCTAssertNotNil(fileMenu?.item(withTitle: "Import Brand Folder…"))
+
+        let root = try makeTempDir("mcp-brand-folder")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let brandDir = root.appendingPathComponent("Creator Studio Brand", isDirectory: true)
+        try FileManager.default.createDirectory(at: brandDir, withIntermediateDirectories: true)
+        try "Primary #10B981 Accent #F59E0B".write(to: brandDir.appendingPathComponent("colors.txt"), atomically: true, encoding: .utf8)
+        try writeSolidPNG(to: brandDir.appendingPathComponent("studio-logo.png"), r: 16, g: 185, b: 129)
+
+        let brandStore = BrandKitStore(directory: root.appendingPathComponent("BrandKits", isDirectory: true))
+        let bridge = LocalStudioBridge.shared
+        let prevBrandStore = bridge.brandKitStore
+        defer {
+            bridge.disable()
+            bridge.brandKitStore = prevBrandStore
+        }
+        bridge.brandKitStore = brandStore
+        bridge.enable()
+
+        let replies = try await sendMCPRequests([
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": [
+                "name": "import_brand_folder",
+                "arguments": ["folder_path": root.path + "/../escape"]
+            ]],
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": [
+                "name": "import_brand_folder",
+                "arguments": ["folder_path": brandDir.path, "save": true]
+            ]]
+        ], captureKey: nil)
+
+        let (_, err1) = try parseToolPayload(replies[0])
+        XCTAssertTrue(err1, "Path traversal on import_brand_folder must fail")
+
+        let (r2, err2) = try parseToolPayload(replies[1])
+        XCTAssertFalse(err2, "import_brand_folder failed: \(r2)")
+        XCTAssertEqual(r2["ok"] as? Bool, true)
+        XCTAssertEqual(r2["logo_candidates_count"] as? Int, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (r2["preview_html_path"] as? String) ?? ""))
     }
 }

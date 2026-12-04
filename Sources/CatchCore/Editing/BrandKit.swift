@@ -90,6 +90,8 @@ public struct BrandKit: Codable, Identifiable, Equatable, Sendable {
     public var safeZones: [String: BrandSafeZone]
 
     // Optional local brand assets
+    public var sourceFolderPath: String?
+    public var fontFilePaths: [String]
     public var logoPath: String?
     public var logoPosition: String
     public var introPath: String?
@@ -128,6 +130,8 @@ public struct BrandKit: Codable, Identifiable, Equatable, Sendable {
         cornerRadius: Double = 24,
         shadow: Bool = true,
         safeZones: [String: BrandSafeZone] = BrandSafeZone.defaults,
+        sourceFolderPath: String? = nil,
+        fontFilePaths: [String] = [],
         logoPath: String? = nil,
         logoPosition: String = "top_right",
         introPath: String? = nil,
@@ -155,6 +159,8 @@ public struct BrandKit: Codable, Identifiable, Equatable, Sendable {
         self.cornerRadius = cornerRadius
         self.shadow = shadow
         self.safeZones = safeZones.isEmpty ? BrandSafeZone.defaults : safeZones
+        self.sourceFolderPath = sourceFolderPath
+        self.fontFilePaths = fontFilePaths
         self.logoPath = logoPath
         self.logoPosition = Self.validLogoPositions.contains(logoPosition) ? logoPosition : "top_right"
         self.introPath = introPath
@@ -163,6 +169,51 @@ public struct BrandKit: Codable, Identifiable, Equatable, Sendable {
         self.musicGainDB = musicGainDB
         self.sfxLibraryDir = sfxLibraryDir
         self.datedRules = datedRules
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, slug, name, updatedAt
+        case primaryColor, secondaryColor, accentColor, textColor, background
+        case fontFamily, captionConfig, hookHeadlineFontSize
+        case defaultAspectRatio, cropMode, padding, cornerRadius, shadow
+        case safeZones, sourceFolderPath, fontFilePaths
+        case logoPath, logoPosition, introPath, outroPath, musicBedPath, musicGainDB, sfxLibraryDir
+        case datedRules
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        name = try c.decode(String.self, forKey: .name)
+        slug = Self.slugify((try c.decodeIfPresent(String.self, forKey: .slug)) ?? name)
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        primaryColor = try c.decodeIfPresent(String.self, forKey: .primaryColor) ?? "#0D44E8"
+        secondaryColor = try c.decodeIfPresent(String.self, forKey: .secondaryColor) ?? "#0F172A"
+        accentColor = try c.decodeIfPresent(String.self, forKey: .accentColor) ?? "#FACC15"
+        textColor = try c.decodeIfPresent(String.self, forKey: .textColor) ?? "#F8FAFC"
+        background = try c.decodeIfPresent(CatchBackgroundStyle.self, forKey: .background)
+            ?? CatchBackgroundStyle(type: "gradient", value: secondaryColor, gradient: [secondaryColor, primaryColor])
+        fontFamily = try c.decodeIfPresent(String.self, forKey: .fontFamily) ?? "Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+        captionConfig = try c.decodeIfPresent(CatchCaptionConfig.self, forKey: .captionConfig) ?? CatchCaptionConfig()
+        hookHeadlineFontSize = try c.decodeIfPresent(Double.self, forKey: .hookHeadlineFontSize) ?? 60
+        defaultAspectRatio = try c.decodeIfPresent(String.self, forKey: .defaultAspectRatio) ?? "9:16"
+        let rawCrop = try c.decodeIfPresent(String.self, forKey: .cropMode) ?? "zoom_to_speaker"
+        cropMode = Self.validCropModes.contains(rawCrop) ? rawCrop : "zoom_to_speaker"
+        padding = try c.decodeIfPresent(Double.self, forKey: .padding) ?? 0
+        cornerRadius = try c.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 24
+        shadow = try c.decodeIfPresent(Bool.self, forKey: .shadow) ?? true
+        safeZones = try c.decodeIfPresent([String: BrandSafeZone].self, forKey: .safeZones) ?? BrandSafeZone.defaults
+        sourceFolderPath = try c.decodeIfPresent(String.self, forKey: .sourceFolderPath)
+        fontFilePaths = try c.decodeIfPresent([String].self, forKey: .fontFilePaths) ?? []
+        logoPath = try c.decodeIfPresent(String.self, forKey: .logoPath)
+        let rawLogoPos = try c.decodeIfPresent(String.self, forKey: .logoPosition) ?? "top_right"
+        logoPosition = Self.validLogoPositions.contains(rawLogoPos) ? rawLogoPos : "top_right"
+        introPath = try c.decodeIfPresent(String.self, forKey: .introPath)
+        outroPath = try c.decodeIfPresent(String.self, forKey: .outroPath)
+        musicBedPath = try c.decodeIfPresent(String.self, forKey: .musicBedPath)
+        musicGainDB = try c.decodeIfPresent(Double.self, forKey: .musicGainDB) ?? -18.0
+        sfxLibraryDir = try c.decodeIfPresent(String.self, forKey: .sfxLibraryDir)
+        datedRules = try c.decodeIfPresent([BrandKitRule].self, forKey: .datedRules) ?? []
     }
 
     public static func slugify(_ raw: String) -> String {
@@ -584,6 +635,28 @@ public final class BrandKitStore: @unchecked Sendable {
         let logoSummary = kit.logoPath.map {
             "\(escapeHTML(URL(fileURLWithPath: $0).lastPathComponent)) (\(escapeHTML(kit.logoPosition)))"
         } ?? "None"
+        let introSummary = kit.introPath.map { escapeHTML(URL(fileURLWithPath: $0).lastPathComponent) } ?? "None"
+        let outroSummary = kit.outroPath.map { escapeHTML(URL(fileURLWithPath: $0).lastPathComponent) } ?? "None"
+        let sfxSummary = kit.sfxLibraryDir.map { escapeHTML(URL(fileURLWithPath: $0).lastPathComponent) } ?? "None"
+        let fontsSummary = kit.fontFilePaths.isEmpty
+            ? "System / installed fonts"
+            : "\(kit.fontFilePaths.count) bundled file(s): \(kit.fontFilePaths.prefix(3).map { escapeHTML(URL(fileURLWithPath: $0).lastPathComponent) }.joined(separator: ", "))"
+
+        let fontFaceCSS = generateFontFaceCSS(for: kit)
+        let primaryFontName = kit.fontFamily.split(separator: ",").first.map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        } ?? kit.fontFamily
+
+        let headerLogoHTML: String
+        let phoneLogoHTML: String
+        if let logoPath = kit.logoPath, !logoPath.isEmpty, FileManager.default.fileExists(atPath: logoPath) {
+            let logoURLString = URL(fileURLWithPath: logoPath).absoluteString
+            headerLogoHTML = "<img class=\"header-logo\" src=\"\(escapeHTML(logoURLString))\" alt=\"\(escapeHTML(kit.name)) logo\" />"
+            phoneLogoHTML = "<img class=\"phone-logo pos-\(escapeHTML(kit.logoPosition))\" src=\"\(escapeHTML(logoURLString))\" alt=\"Logo\" />"
+        } else {
+            headerLogoHTML = ""
+            phoneLogoHTML = ""
+        }
 
         return """
         <!doctype html>
@@ -593,6 +666,7 @@ public final class BrandKitStore: @unchecked Sendable {
           <meta name="viewport" content="width=device-width,initial-scale=1" />
           <title>Brand Preview — \(escapeHTML(kit.name))</title>
           <style>
+            \(fontFaceCSS)
             :root {
               --primary: \(escapeHTML(kit.primaryColor));
               --secondary: \(escapeHTML(kit.secondaryColor));
@@ -611,15 +685,17 @@ public final class BrandKitStore: @unchecked Sendable {
             }
             .page { max-width: 1120px; margin: 0 auto; display: grid; gap: 24px; }
             .header {
-              display: flex; justify-content: space-between; align-items: flex-end;
+              display: flex; justify-content: space-between; align-items: center; gap: 18px;
               padding: 24px 28px; border-radius: 18px;
               background: \(bgCSS); border: 1px solid rgba(255,255,255,0.14);
             }
+            .header-brand { display: flex; align-items: center; gap: 16px; }
+            .header-logo { max-height: 56px; max-width: 160px; object-fit: contain; filter: drop-shadow(0 4px 12px rgba(0,0,0,0.45)); }
             .header h1 { margin: 0 0 6px; font-family: var(--brand-font); color: var(--text); font-size: 32px; }
             .header .meta { font-size: 13px; color: rgba(248,250,252,0.78); }
             .pill {
               display: inline-block; padding: 6px 12px; border-radius: 999px;
-              background: var(--primary); color: #fff; font-size: 12px; font-weight: 700;
+              background: var(--primary); color: #fff; font-size: 12px; font-weight: 700; white-space: nowrap;
             }
             .grid-2 { display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 24px; }
             @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
@@ -655,6 +731,11 @@ public final class BrandKitStore: @unchecked Sendable {
               display: flex; align-items: center; justify-content: center;
               font-size: 12px; color: rgba(255,255,255,0.75); letter-spacing: 0.04em;
             }
+            .phone-logo { position: absolute; max-width: 68px; max-height: 28px; object-fit: contain; z-index: 5; filter: drop-shadow(0 2px 6px rgba(0,0,0,0.6)); }
+            .phone-logo.pos-top_right { top: \(topPct + 2)%; right: \(rightPct)%; }
+            .phone-logo.pos-top_left { top: \(topPct + 2)%; left: \(leftPct)%; }
+            .phone-logo.pos-bottom_right { bottom: \(bottomPct + 2)%; right: \(rightPct)%; }
+            .phone-logo.pos-bottom_left { bottom: \(bottomPct + 2)%; left: \(leftPct)%; }
             .safe-top {
               position: absolute; top: 0; left: 0; right: 0; height: \(topPct)%;
               background: rgba(239,68,68,0.22); border-bottom: 1px dashed rgba(248,113,113,0.75);
@@ -666,7 +747,7 @@ public final class BrandKitStore: @unchecked Sendable {
               display: flex; align-items: center; justify-content: center; font-size: 10px; color: #fecaca;
             }
             .phone-hook {
-              position: absolute; top: \(topPct + 3)%; left: \(leftPct)%; right: \(rightPct)%;
+              position: absolute; top: \(topPct + 10)%; left: \(leftPct)%; right: \(rightPct)%;
               background: var(--primary); color: #fff; padding: 8px 12px; border-radius: 10px;
               font-family: var(--brand-font); font-size: 14px; font-weight: 800; text-align: center;
             }
@@ -692,9 +773,12 @@ public final class BrandKitStore: @unchecked Sendable {
         <body>
           <main class="page">
             <header class="header">
-              <div>
-                <h1>\(escapeHTML(kit.name))</h1>
-                <div class="meta">Slug: <code>\(escapeHTML(kit.slug))</code> · Default Ratio: <strong>\(escapeHTML(kit.defaultAspectRatio))</strong> · Crop: <strong>\(escapeHTML(kit.cropMode))</strong> · Updated: \(escapeHTML(updatedStr))</div>
+              <div class="header-brand">
+                \(headerLogoHTML)
+                <div>
+                  <h1>\(escapeHTML(kit.name))</h1>
+                  <div class="meta">Slug: <code>\(escapeHTML(kit.slug))</code> · Default Ratio: <strong>\(escapeHTML(kit.defaultAspectRatio))</strong> · Crop: <strong>\(escapeHTML(kit.cropMode))</strong> · Updated: \(escapeHTML(updatedStr))</div>
+                </div>
               </div>
               <span class="pill">Catch Brand Kit Specimen</span>
             </header>
@@ -715,7 +799,7 @@ public final class BrandKitStore: @unchecked Sendable {
                   <h2>Typography, Hook Card &amp; Karaoke Captions</h2>
                   <div class="type-sample">
                     <p class="type-hook">3 Secrets That Cut Podcast Editing Time in Half</p>
-                    <p class="type-body">Font: <code>\(escapeHTML(kit.fontFamily))</code> · Hook size: \(Int(kit.hookHeadlineFontSize))px · Caption style: <code>\(escapeHTML(kit.captionConfig.style))</code> (\(Int(kit.captionConfig.fontSize))px, max \(kit.captionConfig.maxWordsPerLine) words/line)</p>
+                    <p class="type-body">Primary font: <code>\(escapeHTML(primaryFontName))</code> · Hook size: \(Int(kit.hookHeadlineFontSize))px · Caption style: <code>\(escapeHTML(kit.captionConfig.style))</code> (\(Int(kit.captionConfig.fontSize))px, max \(kit.captionConfig.maxWordsPerLine) words/line)</p>
                     <div class="caption-sample">
                       <span class="word">Never</span>
                       <span class="word active">clip</span>
@@ -729,7 +813,10 @@ public final class BrandKitStore: @unchecked Sendable {
                   <h2>Assets &amp; Audio Defaults</h2>
                   <dl class="kv">
                     <dt>Logo Watermark</dt><dd>\(logoSummary)</dd>
+                    <dt>Custom Fonts</dt><dd>\(fontsSummary)</dd>
+                    <dt>Intro / Outro Stings</dt><dd>Intro: \(introSummary) · Outro: \(outroSummary)</dd>
                     <dt>Music Bed</dt><dd>\(musicSummary)</dd>
+                    <dt>SFX Library</dt><dd>\(sfxSummary)</dd>
                     <dt>Framing</dt><dd>padding \(Int(kit.padding))px · radius \(Int(kit.cornerRadius))px · shadow \(kit.shadow ? "on" : "off")</dd>
                     <dt>9:16 Safe Zones</dt><dd>top \(topPct)% · bottom \(bottomPct)% · sides \(leftPct)% / \(rightPct)%</dd>
                   </dl>
@@ -740,6 +827,7 @@ public final class BrandKitStore: @unchecked Sendable {
                 <h2>9:16 Safe-Zone Guide</h2>
                 <div class="phone">
                   <div class="phone-media">\(escapeHTML(kit.cropMode.uppercased()))</div>
+                  \(phoneLogoHTML)
                   <div class="safe-top">TOP EXCLUSION (\(topPct)%)</div>
                   <div class="phone-hook">3-Second Hook Headline</div>
                   <div class="phone-caption"><span>Word-synced <span class="hi">karaoke</span></span></div>
@@ -760,6 +848,47 @@ public final class BrandKitStore: @unchecked Sendable {
         </body>
         </html>
         """
+    }
+
+    public static func generateFontFaceCSS(for kit: BrandKit) -> String {
+        guard !kit.fontFilePaths.isEmpty else { return "" }
+        let primaryFamily = kit.fontFamily.split(separator: ",").first.map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        } ?? "BrandCustomFont"
+
+        var rules: [String] = []
+        for path in kit.fontFilePaths where FileManager.default.fileExists(atPath: path) {
+            let url = URL(fileURLWithPath: path)
+            let ext = url.pathExtension.lowercased()
+            let formatName: String
+            switch ext {
+            case "otf": formatName = "opentype"
+            case "woff2": formatName = "woff2"
+            case "woff": formatName = "woff"
+            default: formatName = "truetype"
+            }
+            let lowerName = url.deletingPathExtension().lastPathComponent.lowercased()
+            let weight: String
+            if lowerName.contains("black") || lowerName.contains("heavy") { weight = "900" }
+            else if lowerName.contains("extrabold") || lowerName.contains("ultrabold") { weight = "800" }
+            else if lowerName.contains("bold") { weight = "700" }
+            else if lowerName.contains("semibold") || lowerName.contains("demibold") { weight = "600" }
+            else if lowerName.contains("medium") { weight = "500" }
+            else if lowerName.contains("light") { weight = "300" }
+            else { weight = "400" }
+            let style = lowerName.contains("italic") ? "italic" : "normal"
+            let escapedFamily = primaryFamily.replacingOccurrences(of: "'", with: "\\'")
+            rules.append("""
+            @font-face {
+              font-family: '\(escapedFamily)';
+              src: url('\(url.absoluteString)') format('\(formatName)');
+              font-weight: \(weight);
+              font-style: \(style);
+              font-display: swap;
+            }
+            """)
+        }
+        return rules.joined(separator: "\n")
     }
 
     // MARK: - Private Storage Helpers

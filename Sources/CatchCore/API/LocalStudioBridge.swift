@@ -55,6 +55,7 @@ final class LocalStudioBridge: ObservableObject {
         "render_take",
         "qa_take",
         "import_media",
+        "import_brand_folder",
         "list_brand_kits",
         "save_brand_kit",
         "score_episode_moments",

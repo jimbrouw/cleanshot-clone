@@ -85,6 +85,11 @@ extension LocalStudioBridge {
                 try self.handleImportMedia(request)
             }
 
+        case "import_brand_folder":
+            runEditingAsync(completion: completion) {
+                try self.handleImportBrandFolder(request)
+            }
+
         case "list_brand_kits":
             runEditingAsync(completion: completion) {
                 self.handleListBrandKits(request)
@@ -881,6 +886,45 @@ extension LocalStudioBridge {
         if let proj = result.projectDir { payload["project_dir"] = proj.path }
         if let wordCount = result.attachedTranscriptWordCount {
             payload["attached_transcript_word_count"] = wordCount
+        }
+        return payload
+    }
+
+    private func handleImportBrandFolder(_ request: [String: Any]) throws -> [String: Any] {
+        guard let rawFolder = request["folder_path"] as? String, !rawFolder.isEmpty else {
+            throw BridgeError.message("folder_path is required.")
+        }
+        let folderURL = try validateNoTraversal(rawFolder)
+        let preferredName = request["name"] as? String
+        let preferredSlug = request["slug"] as? String
+        let shouldSave = (request["save"] as? Bool) ?? true
+
+        let scan = try BrandFolderImporter.scanFolder(
+            at: folderURL,
+            preferredName: preferredName,
+            preferredSlug: preferredSlug
+        )
+        var payload: [String: Any] = [
+            "ok": true,
+            "folder_path": scan.folderPath,
+            "saved": shouldSave,
+            "summary_notes": scan.summaryNotes,
+            "extracted_hex_colors": scan.extractedHexColors,
+            "fonts_count": scan.fonts.count,
+            "logo_candidates_count": scan.logoCandidates.count,
+            "intro_candidates_count": scan.introCandidates.count,
+            "outro_candidates_count": scan.outroCandidates.count,
+            "music_bed_candidates_count": scan.musicBedCandidates.count,
+            "sfx_files_count": scan.sfxFiles.count,
+            "scan": scan.jsonDictionary()
+        ]
+        if shouldSave {
+            let saved = try brandKitStore.saveKit(scan.suggestedKit)
+            payload["file_path"] = saved.fileURL.path
+            payload["preview_html_path"] = saved.previewHTMLURL.path
+            payload["brand_kit"] = saved.kit.jsonDictionary()
+        } else {
+            payload["brand_kit"] = scan.suggestedKit.jsonDictionary()
         }
         return payload
     }

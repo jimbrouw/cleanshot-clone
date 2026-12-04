@@ -27,6 +27,8 @@ public final class PodcastClipsSheetModel: ObservableObject {
 
     // Quick New Brand Kit sheet state
     @Published public var showingNewKitEditor: Bool = false
+    @Published public var pendingFolderScan: BrandFolderScanResult?
+    @Published public var showingFolderImportSheet: Bool = false
     @Published public var newKitName: String = ""
     @Published public var newKitPrimaryHex: String = "#0D44E8"
     @Published public var newKitAccentHex: String = "#FACC15"
@@ -126,6 +128,24 @@ public final class PodcastClipsSheetModel: ObservableObject {
             newKitName = ""
             newKitMusicPath = ""
             statusText = "Saved Brand Kit '\(saved.kit.name)'."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func importBrandFolderFromPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Brand Folder"
+        panel.message = "Select a folder containing your logos, fonts, stings, music, SFX, or brand guide."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        do {
+            let scan = try BrandFolderImporter.scanFolder(at: folderURL)
+            pendingFolderScan = scan
+            showingFolderImportSheet = true
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -338,6 +358,14 @@ public struct PodcastClipsSheetView: View {
         }
         .padding(18)
         .frame(minWidth: 820, minHeight: 620)
+        .sheet(isPresented: $model.showingFolderImportSheet) {
+            if let scan = model.pendingFolderScan {
+                BrandFolderImportSheetView(scan: scan, brandKitStore: model.brandKitStore) { savedKit in
+                    model.reloadBrandKits(preferredSlug: savedKit.slug)
+                    model.statusText = "Imported Brand Kit '\(savedKit.name)' from folder."
+                }
+            }
+        }
     }
 
     // MARK: - Header
@@ -379,7 +407,12 @@ public struct PodcastClipsSheetView: View {
             .controlSize(.small)
             .disabled(model.selectedBrandKit == nil)
 
-            Button(model.showingNewKitEditor ? "Cancel New Kit" : "New Brand Kit…") {
+            Button("Import Brand Folder…") {
+                model.importBrandFolderFromPanel()
+            }
+            .controlSize(.small)
+
+            Button(model.showingNewKitEditor ? "Cancel New Kit" : "New Kit…") {
                 model.showingNewKitEditor.toggle()
             }
             .controlSize(.small)

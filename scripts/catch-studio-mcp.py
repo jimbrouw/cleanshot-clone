@@ -28,6 +28,7 @@ EDITING_TOOLS = {
     "render_take",
     "qa_take",
     "import_media",
+    "import_brand_folder",
     "list_brand_kits",
     "save_brand_kit",
     "score_episode_moments",
@@ -224,6 +225,12 @@ TOOLS = [
         "title": {"type": "string"},
         "transcript_path": {"type": "string"},
     }, ["media_path"]),
+    ("import_brand_folder", "Scan a local folder of brand assets (logos, .ttf/.otf/.woff2 fonts, brand guide PDF/TXT/CSS colors, intro/outro stings, music beds, SFX) offline and build a reusable Brand Kit + one-page HTML preview.", {
+        "folder_path": {"type": "string"},
+        "name": {"type": "string"},
+        "slug": {"type": "string"},
+        "save": {"type": "boolean"},
+    }, ["folder_path"]),
     ("list_brand_kits", "List saved reusable Brand Kit JSON files stored locally in Catch.", {
         "seed_starter_if_empty": {"type": "boolean"},
     }, []),

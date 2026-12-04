@@ -241,16 +241,17 @@ final class HyperFramesMCPEditingTests: XCTestCase {
         XCTAssertFalse(namesNoKey.contains("load_script"))
         XCTAssertNotNil(withoutKey[1]["error"], "Calling capture tool without capture key must fail")
 
-        // With CATCH_CAPTURE_KEY: all 29 tools appear (7 capture + 22 editing)
+        // With CATCH_CAPTURE_KEY: all 30 tools appear (7 capture + 23 editing)
         let withKey = try await sendMCPRequests([
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [:]]
         ], captureKey: "dummy-session-key")
         let toolsWithKey = try XCTUnwrap((withKey[0]["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let namesWithKey = Set(toolsWithKey.compactMap { $0["name"] as? String })
-        XCTAssertEqual(namesWithKey.count, 29)
+        XCTAssertEqual(namesWithKey.count, 30)
         XCTAssertTrue(namesWithKey.contains("start"))
         XCTAssertTrue(namesWithKey.contains("load_script"))
         XCTAssertTrue(namesWithKey.contains("import_media"))
+        XCTAssertTrue(namesWithKey.contains("import_brand_folder"))
         XCTAssertTrue(namesWithKey.contains("render_clip_batch"))
     }
 

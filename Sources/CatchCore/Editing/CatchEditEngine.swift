@@ -531,6 +531,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             hookHeadlineFontSize: kit.hookHeadlineFontSize,
             logoPath: kit.logoPath,
             logoPosition: kit.logoPosition,
+            fontFilePaths: kit.fontFilePaths.isEmpty ? nil : kit.fontFilePaths,
             safeZoneTop: safeZone.top,
             safeZoneBottom: safeZone.bottom,
             safeZoneLeft: safeZone.left,
@@ -1349,6 +1350,40 @@ public final class CatchEditEngine: @unchecked Sendable {
             }
         }
 
+        // Stage optional custom Brand Kit font files into composition/media/fonts/ and emit @font-face CSS
+        var customFontCSS = ""
+        if let fontPaths = state.brandOverlay?.fontFilePaths, !fontPaths.isEmpty {
+            let fontsDir = compDir.appendingPathComponent("media/fonts", isDirectory: true)
+            try? FileManager.default.createDirectory(at: fontsDir, withIntermediateDirectories: true)
+            let primaryFamily = state.captions.fontFamily.split(separator: ",").first.map {
+                String($0).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            } ?? "BrandCustomFont"
+            let escapedFamily = primaryFamily.replacingOccurrences(of: "'", with: "\\'")
+            var fontRules: [String] = []
+            for path in fontPaths where FileManager.default.fileExists(atPath: path) {
+                let src = URL(fileURLWithPath: path)
+                let dst = fontsDir.appendingPathComponent(src.lastPathComponent)
+                try? FileManager.default.removeItem(at: dst)
+                if (try? FileManager.default.copyItem(at: src, to: dst)) != nil {
+                    let ext = src.pathExtension.lowercased()
+                    let fmt = ext == "otf" ? "opentype" : (ext == "woff2" ? "woff2" : (ext == "woff" ? "woff" : "truetype"))
+                    let stemLower = src.deletingPathExtension().lastPathComponent.lowercased()
+                    let weight: String
+                    if stemLower.contains("black") || stemLower.contains("heavy") { weight = "900" }
+                    else if stemLower.contains("extrabold") || stemLower.contains("ultrabold") { weight = "800" }
+                    else if stemLower.contains("bold") { weight = "700" }
+                    else if stemLower.contains("semibold") || stemLower.contains("demibold") { weight = "600" }
+                    else if stemLower.contains("medium") { weight = "500" }
+                    else if stemLower.contains("light") { weight = "300" }
+                    else { weight = "400" }
+                    let style = stemLower.contains("italic") ? "italic" : "normal"
+                    let relPath = "media/fonts/\(src.lastPathComponent)"
+                    fontRules.append("@font-face { font-family: '\(escapedFamily)'; src: url('\(Self.escapeHTML(relPath))') format('\(fmt)'); font-weight: \(weight); font-style: \(style); font-display: swap; }")
+                }
+            }
+            customFontCSS = fontRules.joined(separator: "\n            ")
+        }
+
         let safeTopPct = Int(((state.brandOverlay?.safeZoneTop ?? (state.framing.aspectRatio == "9:16" ? 0.14 : 0.06)) * 100.0).rounded())
         let safeBottomPct = Int(((state.brandOverlay?.safeZoneBottom ?? (state.framing.aspectRatio == "9:16" ? 0.26 : 0.07)) * 100.0).rounded())
         let safeSidePct = Int(((state.brandOverlay?.safeZoneLeft ?? 0.06) * 100.0).rounded())
@@ -1375,6 +1410,7 @@ public final class CatchEditEngine: @unchecked Sendable {
           <meta charset="utf-8" />
           <title>\(Self.escapeHTML(state.name))</title>
           <style>
+            \(customFontCSS)
             * { box-sizing: border-box; }
             html, body { margin: 0; padding: 0; width: \(state.width)px; height: \(state.height)px; overflow: hidden; background: \(bgCSS); font-family: \(state.captions.fontFamily); -webkit-font-smoothing: antialiased; }
             #stage { position: relative; width: \(state.width)px; height: \(state.height)px; padding: \(state.framing.padding)px; display: flex; align-items: center; justify-content: center; overflow: hidden; }

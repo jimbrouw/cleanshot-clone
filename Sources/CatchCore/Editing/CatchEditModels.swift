@@ -451,6 +451,7 @@ public struct CatchBrandOverlayConfig: Codable, Equatable, Sendable {
     public var hookHeadlineFontSize: Double
     public var logoPath: String?
     public var logoPosition: String
+    public var fontFilePaths: [String]?
     public var safeZoneTop: Double
     public var safeZoneBottom: Double
     public var safeZoneLeft: Double
@@ -463,6 +464,7 @@ public struct CatchBrandOverlayConfig: Codable, Equatable, Sendable {
         hookHeadlineFontSize: Double = 60,
         logoPath: String? = nil,
         logoPosition: String = "top_right",
+        fontFilePaths: [String]? = nil,
         safeZoneTop: Double = 0.14,
         safeZoneBottom: Double = 0.26,
         safeZoneLeft: Double = 0.06,
@@ -474,6 +476,7 @@ public struct CatchBrandOverlayConfig: Codable, Equatable, Sendable {
         self.hookHeadlineFontSize = hookHeadlineFontSize
         self.logoPath = logoPath
         self.logoPosition = logoPosition
+        self.fontFilePaths = fontFilePaths
         self.safeZoneTop = safeZoneTop
         self.safeZoneBottom = safeZoneBottom
         self.safeZoneLeft = safeZoneLeft

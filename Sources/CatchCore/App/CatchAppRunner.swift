@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Carbon
 import Combine
+import SwiftUI
 import UniformTypeIdentifiers
 
 public final class CatchAppRunner: NSObject, NSApplicationDelegate {
@@ -24,6 +25,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
     private var clipboardMonitoringPreference: AnyCancellable?
     private var menuBarIconPreference: AnyCancellable?
     private var hasHandledOpenEvent = false
+    private var brandImportWindow: NSWindow?
 
     public static func run() {
         let app = NSApplication.shared
@@ -206,6 +208,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         let fileMenuItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
+        fileMenu.addItem(makeItem("Import Brand Folder…", action: #selector(cmdImportBrandFolder), key: ""))
         fileMenu.addItem(.separator())
         fileMenu.addItem(makeItem("Open in Annotate...", action: #selector(cmdOpenAnnotate), key: "o"))
         fileMenu.addItem(makeItem("Open from Clipboard", action: #selector(cmdOpenFromClipboard), key: ""))
@@ -318,6 +321,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         menu.addItem(makeItem("Catch Studio — Dual 4K ISO (Clean Screen + 4K Cam + WAV)...", action: #selector(cmdOpenDualISOStudio), key: ""))
         menu.addItem(makeItem("Catch Studio — Podcast Camera (Full 4K Cam + Teleprompter + WAV)...", action: #selector(cmdOpenPodcastCameraStudio), key: ""))
         menu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
+        menu.addItem(makeItem("Import Brand Folder…", action: #selector(cmdImportBrandFolder), key: ""))
         menu.addItem(makeItem("Toggle Teleprompter", action: #selector(cmdToggleTeleprompter), key: ""))
         let endSession = makeItem("End Agent Capture Session", action: #selector(cmdEndAgentCaptureSession), key: "")
         menu.addItem(endSession)
@@ -401,6 +405,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
     }
     @objc private func cmdOpenAnnotate() { openFileForAnnotate() }
     @objc private func cmdImportVideoEpisode() { importVideoEpisodeFromPanel() }
+    @objc private func cmdImportBrandFolder() { importBrandFolderFromPanel() }
     @objc private func cmdOpenFromClipboard() { AnnotateWindowController.openFromClipboard() }
     @objc private func cmdPinFile() { openFileForPin() }
     @objc private func cmdUnlockPinned() { PinnedScreenshotController.shared.unlockAll() }
@@ -451,6 +456,42 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Could Not Import Media"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    public func importBrandFolderFromPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Brand Folder"
+        panel.message = "Select a folder containing your logos, fonts, stings, music, SFX, or brand guide."
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+        do {
+            let scan = try BrandFolderImporter.scanFolder(at: folderURL)
+            let window = NSWindow(
+                contentRect: NSRect(x: 200, y: 140, width: 760, height: 580),
+                styleMask: [.titled, .closable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.title = "Import Brand Kit — \(scan.suggestedName)"
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: BrandFolderImportSheetView(
+                scan: scan,
+                brandKitStore: .shared
+            ) { [weak window] _ in
+                window?.close()
+            })
+            brandImportWindow = window
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could Not Scan Brand Folder"
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
