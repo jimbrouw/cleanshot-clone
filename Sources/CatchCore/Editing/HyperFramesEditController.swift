@@ -1058,6 +1058,80 @@ public final class HyperFramesEditController: ObservableObject {
         }
     }
 
+    public func openHyperFramesStudio(brandKitSlug: String? = nil) {
+        let engine = self.engine
+        let primaryURL = self.bundle.primaryVideoURL
+        let selectedKit = brandKitSlug.flatMap { BrandKitStore.shared.loadKit(idOrSlug: $0) }
+        jobState = .running(title: "HyperFrames Studio", step: "Starting local Studio timeline…", progress: 0.35)
+        appendLog("Launching HyperFrames Studio for \(primaryURL.lastPathComponent)…")
+
+        Task {
+            do {
+                let session = try await runBlocking { () -> CatchEditEngine.HyperFramesStudioSession in
+                    let (state, _) = try engine.initEditProject(takeURL: primaryURL)
+                    let dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+                    // Load existing captions sidecar into transcript.output.json if available so captions show in Studio
+                    if !FileManager.default.fileExists(atPath: CatchEditEngine.sourceTranscriptURL(in: dir).path) {
+                        _ = try? engine.transcribeTake(projectDir: dir, engine: "captions_sidecar")
+                    }
+                    if let kit = selectedKit, state.brandKitID == nil {
+                        _ = try? engine.applyBrandKit(kit, projectDir: dir, aspectRatio: state.framing.aspectRatio, cropMode: kit.cropMode)
+                    }
+                    return try engine.launchHyperFramesStudio(projectDir: dir)
+                }
+                activeProjectDir = URL(fileURLWithPath: session.projectDirPath, isDirectory: true)
+                appendLog("HyperFrames Studio running at \(session.studioURL)")
+                jobState = .completed("HyperFrames Studio open (\(session.serverURL))")
+
+                HyperFramesStudioWindowController.shared.show(
+                    title: primaryURL.deletingPathExtension().lastPathComponent,
+                    session: session,
+                    engine: engine,
+                    onRenderAndImport: { [weak self] in
+                        self?.renderCurrentCompositionAndImport()
+                    }
+                )
+            } catch {
+                appendLog("Could not start HyperFrames Studio: \(error.localizedDescription)")
+                jobState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    public func renderCurrentCompositionAndImport() {
+        guard !jobState.isRunning else { return }
+        let token = UUID()
+        jobToken = token
+        cancellableExecutor?.resetCancellation()
+        jobState = .running(title: "HyperFrames Studio", step: "Rendering edited composition…", progress: 0.25)
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (state, _) = try await runBlocking {
+                    try self.engine.initEditProject(takeURL: self.bundle.primaryVideoURL)
+                }
+                let projectDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+                self.activeProjectDir = projectDir
+                try await self.renderAndImportVersion(
+                    projectDir: projectDir,
+                    presetTitle: "HyperFrames Studio",
+                    notes: "Rendered from HyperFrames Studio",
+                    token: token
+                )
+            } catch is CancellationError {
+                if self.jobToken == token {
+                    self.jobState = .cancelled("Render cancelled. Raw take is unchanged.")
+                }
+            } catch {
+                if self.jobToken == token {
+                    self.appendLog("Studio render failed: \(error.localizedDescription)")
+                    self.jobState = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     // MARK: - Concurrency Helpers
 
     private func checkNotCancelled(_ token: UUID) throws {

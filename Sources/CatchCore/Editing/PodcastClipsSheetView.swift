@@ -300,6 +300,36 @@ public final class PodcastClipsSheetModel: ObservableObject {
         }
     }
 
+    public func openClipInHyperFramesStudio(_ outcome: ClipRenderOutcome) {
+        let clipDir = ClipPipelineEngine.clipProjectDirURL(
+            in: projectDir,
+            clipID: outcome.clipID,
+            aspectRatio: outcome.aspectRatio
+        )
+        let engine = self.editEngine
+        let title = "\(outcome.clipID) — \(outcome.title) (\(outcome.aspectRatio))"
+        statusText = "Opening \(outcome.clipID) in HyperFrames Studio…"
+        errorMessage = nil
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let session = try engine.launchHyperFramesStudio(projectDir: clipDir)
+                await MainActor.run {
+                    self.statusText = "Opened \(outcome.clipID) in HyperFrames Studio (\(session.serverURL))."
+                    HyperFramesStudioWindowController.shared.show(
+                        title: title,
+                        session: session,
+                        engine: engine
+                    )
+                }
+            } catch {
+                await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
     public func exportDeliverablesFromPanel() {
         let panel = NSOpenPanel()
         panel.title = "Export Podcast Clips Bundle"
@@ -644,12 +674,17 @@ public struct PodcastClipsSheetView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 6) {
-                                Button("Reveal MP4") {
+                                Button("Open in Studio") {
+                                    model.openClipInHyperFramesStudio(outcome)
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                Button("MP4") {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: outcome.mp4Path)])
                                 }
                                 .controlSize(.mini)
                                 if let firstStill = outcome.cardStillPaths.first {
-                                    Button("Inspect Stills (\(outcome.cardStillPaths.count))") {
+                                    Button("Stills (\(outcome.cardStillPaths.count))") {
                                         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: firstStill)])
                                     }
                                     .controlSize(.mini)

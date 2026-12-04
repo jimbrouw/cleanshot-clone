@@ -75,12 +75,13 @@ TOOLS = [
         "review_url": {"type": "string"},
         "notes": {"type": "string"},
     }, ["rendered_mp4_path"]),
-    ("open_review", "Open Review Take in Catch, launch a local review canvas via serve-review.py, or prepare a here.now review directory.", {
+    ("open_review", "Open Review Take in Catch, launch the embedded HyperFrames Studio timeline, start a local review canvas via serve-review.py, or prepare a here.now review directory.", {
         "take_path": {"type": "string"},
-        "mode": {"type": "string", "enum": ["review_take", "local_canvas", "here_now"]},
+        "mode": {"type": "string", "enum": ["review_take", "local_canvas", "here_now", "hyperframes_studio"]},
         "version": {"type": "string"},
         "port": {"type": "integer", "minimum": 0, "maximum": 65535},
         "start_server": {"type": "boolean"},
+        "open_window": {"type": "boolean"},
     }, []),
 
     # --- Tella-style granular declarative editing tools ---

@@ -457,9 +457,9 @@ extension LocalStudioBridge {
     private func handleOpenReview(_ request: [String: Any]) throws -> [String: Any] {
         let mode = (request["mode"] as? String) ?? "review_take"
         let version = request["version"] as? String
-        let validModes: Set<String> = ["review_take", "local_canvas", "here_now"]
+        let validModes: Set<String> = ["review_take", "local_canvas", "here_now", "hyperframes_studio"]
         guard validModes.contains(mode) else {
-            throw BridgeError.message("mode must be review_take, local_canvas, or here_now.")
+            throw BridgeError.message("mode must be review_take, local_canvas, here_now, or hyperframes_studio.")
         }
 
         let takeURL = try resolveTakeURL(from: request)
@@ -506,6 +506,30 @@ extension LocalStudioBridge {
             if let url = result.url { payload["review_url"] = url }
             if let port = result.port { payload["port"] = port }
             return payload
+
+        case "hyperframes_studio":
+            _ = try editEngine.initEditProject(takeURL: takeURL)
+            let session = try editEngine.launchHyperFramesStudio(projectDir: projectDir)
+            let openWindow = (request["open_window"] as? Bool) ?? true
+            if openWindow {
+                let engineRef = editEngine
+                let title = takeURL.deletingPathExtension().lastPathComponent
+                DispatchQueue.main.async {
+                    HyperFramesStudioWindowController.shared.show(
+                        title: title,
+                        session: session,
+                        engine: engineRef
+                    )
+                }
+            }
+            return [
+                "ok": true,
+                "mode": "hyperframes_studio",
+                "studio_url": session.studioURL,
+                "server_url": session.serverURL,
+                "port": session.port,
+                "composition_dir": session.compositionDirPath
+            ]
 
         case "here_now":
             _ = try editEngine.initEditProject(takeURL: takeURL)

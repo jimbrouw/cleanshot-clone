@@ -57,6 +57,7 @@ public final class CatchEditEngine: @unchecked Sendable {
     private let executor: EditCommandExecutor
     private let lock = NSLock()
     private var activeReviewServers: [String: (process: Process, port: Int, url: String)] = [:]
+    private var activeStudioProjectDirs: Set<String> = []
 
     public init(
         runtime: VideoEditingRuntime = LocalMacVideoEditingRuntime.shared,
@@ -77,6 +78,17 @@ public final class CatchEditEngine: @unchecked Sendable {
         lock.unlock()
         for entry in servers where entry.process.isRunning {
             entry.process.terminate()
+        }
+        stopAllHyperFramesStudios()
+    }
+
+    public func stopAllHyperFramesStudios() {
+        lock.lock()
+        let dirs = Array(activeStudioProjectDirs)
+        activeStudioProjectDirs.removeAll()
+        lock.unlock()
+        for dir in dirs {
+            stopHyperFramesStudio(compositionDir: URL(fileURLWithPath: dir, isDirectory: true))
         }
     }
 
@@ -1055,6 +1067,114 @@ public final class CatchEditEngine: @unchecked Sendable {
         )
     }
 
+    // MARK: - 12b. Embedded HyperFrames Studio (`hyperframes preview`)
+
+    public struct HyperFramesStudioSession: Equatable, Sendable {
+        public let projectDirPath: String
+        public let compositionDirPath: String
+        public let serverURL: String
+        public let studioURL: String
+        public let port: Int
+        public let pid: Int?
+    }
+
+    /// Launches the real local HyperFrames Studio server (`hyperframes preview --background --no-open --json`)
+    /// for a take's `.catch-edit/composition/` directory so Catch can embed it in a native Studio window
+    /// or open it in the browser with full multi-track timeline, filmstrips, layers, inspector, and export.
+    public func launchHyperFramesStudio(projectDir: URL) throws -> HyperFramesStudioSession {
+        let state = try loadState(in: projectDir)
+        let edl = try loadOrCreateEDL(state: state, in: projectDir)
+        try regenerateComposition(state: state, edl: edl, in: projectDir)
+
+        let hf = runtime.resolve(.hyperframes)
+        guard hf.isAvailable, let hfExec = hf.path else {
+            throw CatchEditError.missingRuntimeTool("HyperFrames CLI is not installed. Run Runtime Doctor in Catch Settings.")
+        }
+
+        let compDir = Self.compositionDirURL(in: projectDir)
+        let args = hf.commandArguments(appending: [
+            "preview",
+            compDir.path,
+            "--background",
+            "--no-open",
+            "--json"
+        ])
+
+        guard let proc = executor.execute(
+            executable: hfExec,
+            arguments: args,
+            workingDirectory: compDir,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 30
+        ) else {
+            throw CatchEditError.commandFailed("HyperFrames Studio timed out or failed to start.")
+        }
+        guard proc.exitCode == 0 else {
+            throw CatchEditError.commandFailed("HyperFrames Studio exited \(proc.exitCode): \(proc.combinedOutput.prefix(500))")
+        }
+
+        guard let session = Self.parseHyperFramesPreviewStartJSON(
+            proc.stdout,
+            projectDirPath: projectDir.path,
+            compositionDirPath: compDir.path
+        ) else {
+            throw CatchEditError.commandFailed("Could not parse HyperFrames Studio URL from output: \(proc.stdout.prefix(400))")
+        }
+
+        lock.lock()
+        activeStudioProjectDirs.insert(compDir.path)
+        lock.unlock()
+        return session
+    }
+
+    public func stopHyperFramesStudio(compositionDir: URL) {
+        let hf = runtime.resolve(.hyperframes)
+        guard hf.isAvailable, let hfExec = hf.path else { return }
+        let args = hf.commandArguments(appending: ["preview", compositionDir.path, "--stop", "--json"])
+        _ = executor.execute(
+            executable: hfExec,
+            arguments: args,
+            workingDirectory: compositionDir,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 10
+        )
+        lock.lock()
+        activeStudioProjectDirs.remove(compositionDir.path)
+        lock.unlock()
+    }
+
+    public static func parseHyperFramesPreviewStartJSON(
+        _ stdout: String,
+        projectDirPath: String,
+        compositionDirPath: String
+    ) -> HyperFramesStudioSession? {
+        // Find the JSON object line (ignoring any banner text if present)
+        let candidateLines = stdout.split(separator: "\n").map(String.init).reversed()
+        for line in candidateLines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"),
+                  let data = trimmed.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let result = json["result"] as? [String: Any] else {
+                continue
+            }
+            let serverURL = (result["serverUrl"] as? String) ?? (result["url"] as? String)
+            let studioURL = (result["studioUrl"] as? String) ?? serverURL
+            guard let finalServer = serverURL, let finalStudio = studioURL else { continue }
+            let port = (result["port"] as? Int) ?? URL(string: finalServer)?.port ?? 3002
+            let pid = result["pid"] as? Int
+            return HyperFramesStudioSession(
+                projectDirPath: projectDirPath,
+                compositionDirPath: compositionDirPath,
+                serverURL: finalServer,
+                studioURL: finalStudio,
+                port: port,
+                pid: pid
+            )
+        }
+        return nil
+    }
+
     // MARK: - Non-Destructive Safety & Import
 
     public func assertNonDestructiveOutput(_ candidateURL: URL, against state: CatchEditProjectState) throws {
@@ -1147,7 +1267,33 @@ public final class CatchEditEngine: @unchecked Sendable {
         let duration = max(0.1, edl.output_duration > 0 ? edl.output_duration : state.sourceDuration)
         let outputWords = (try? JSONDecoder().decode([TranscriptWord].self, from: Data(contentsOf: Self.outputTranscriptURL(in: projectDir)))) ?? []
 
-        // 1. composition.json
+        // 1. hyperframes.json & meta.json (required for full HyperFrames Studio preview & autoProxy)
+        let hfConfig: [String: Any] = [
+            "$schema": "https://hyperframes.heygen.com/schema/hyperframes.json",
+            "registry": "https://raw.githubusercontent.com/heygen-com/hyperframes/main/registry",
+            "paths": [
+                "blocks": "compositions",
+                "components": "compositions/components",
+                "assets": "assets"
+            ],
+            "media": [
+                "autoProxy": true
+            ]
+        ]
+        if let hfData = try? JSONSerialization.data(withJSONObject: hfConfig, options: [.prettyPrinted, .sortedKeys]) {
+            try? hfData.write(to: compDir.appendingPathComponent("hyperframes.json"), options: .atomic)
+        }
+        let metaObj: [String: Any] = [
+            "title": state.name,
+            "width": state.width,
+            "height": state.height,
+            "fps": state.fps
+        ]
+        if let metaData = try? JSONSerialization.data(withJSONObject: metaObj, options: [.prettyPrinted, .sortedKeys]) {
+            try? metaData.write(to: compDir.appendingPathComponent("meta.json"), options: .atomic)
+        }
+
+        // 1b. composition.json
         var streamDict: [String: Any] = ["primary": state.streams.primary]
         if let screen = state.streams.screen { streamDict["screen"] = screen }
         if let camera = state.streams.camera { streamDict["camera"] = camera }

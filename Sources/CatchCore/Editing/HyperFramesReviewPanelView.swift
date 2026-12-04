@@ -91,6 +91,16 @@ struct HyperFramesReviewPanelView: View {
             }
             .controlSize(.small)
             .disabled(controller.jobState.isRunning)
+
+            Button {
+                controller.openHyperFramesStudio(brandKitSlug: selectedBrandKitSlug.isEmpty ? nil : selectedBrandKitSlug)
+            } label: {
+                Label("Open Studio", systemImage: "sparkles.tv")
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .help("Open the full interactive HyperFrames multi-track timeline & inspector inside Catch")
+            .disabled(controller.jobState.isRunning)
         }
     }
 

@@ -1054,4 +1054,43 @@ final class PodcastClipsPipelineTests: XCTestCase {
         XCTAssertEqual(r2["logo_candidates_count"] as? Int, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: (r2["preview_html_path"] as? String) ?? ""))
     }
+
+    func testHyperFramesStudioProjectMetadataAndPreviewLifecycle() async throws {
+        // 1. JSON parser unit check
+        let sampleJSON = """
+        {"schemaVersion":1,"operation":"start","ok":true,"result":{"state":"started","mode":"background","projectName":"demo","projectDir":"/tmp/demo","host":"127.0.0.1","port":3045,"pid":4242,"serverUrl":"http://127.0.0.1:3045","studioUrl":"http://127.0.0.1:3045/#project/demo","ready":true}}
+        """
+        let parsed = try XCTUnwrap(CatchEditEngine.parseHyperFramesPreviewStartJSON(
+            sampleJSON,
+            projectDirPath: "/tmp/demo.catch-edit",
+            compositionDirPath: "/tmp/demo"
+        ))
+        XCTAssertEqual(parsed.port, 3045)
+        XCTAssertEqual(parsed.pid, 4242)
+        XCTAssertEqual(parsed.studioURL, "http://127.0.0.1:3045/#project/demo")
+
+        // 2. Verify CatchEditEngine writes hyperframes.json + meta.json and can launch & stop local Studio
+        let root = try makeTempDir("hf-studio-test")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let mp4 = root.appendingPathComponent("StudioDemo.mp4")
+        try await writeSyntheticMP4(to: mp4, width: 640, height: 360, durationSeconds: 2.0)
+
+        let runtime = LocalMacVideoEditingRuntime()
+        let engine = CatchEditEngine(runtime: runtime)
+        let (state, _) = try engine.initEditProject(takeURL: mp4)
+        let projDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+        let compDir = CatchEditEngine.compositionDirURL(in: projDir)
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: compDir.appendingPathComponent("hyperframes.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: compDir.appendingPathComponent("meta.json").path))
+
+        // If local hyperframes binary is installed, verify real localhost Studio start + stop lifecycle
+        let hf = runtime.resolve(.hyperframes)
+        if hf.isAvailable && hf.source != .npxFallback {
+            let session = try engine.launchHyperFramesStudio(projectDir: projDir)
+            defer { engine.stopHyperFramesStudio(compositionDir: compDir) }
+            XCTAssertTrue(session.serverURL.hasPrefix("http://127.0.0.1:"))
+            XCTAssertGreaterThan(session.port, 0)
+        }
+    }
 }
