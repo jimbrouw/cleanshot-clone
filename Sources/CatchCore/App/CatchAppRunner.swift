@@ -207,6 +207,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         // 2. File menu
         let fileMenuItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
         let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(makeItem("Video Studio…", action: #selector(cmdOpenVideoStudio), key: "e", modifiers: [.command, .shift]))
         fileMenu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
         fileMenu.addItem(makeItem("Import Brand Folder…", action: #selector(cmdImportBrandFolder), key: ""))
         fileMenu.addItem(.separator())
@@ -261,6 +262,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         windowMenu.addItem(makeResponderItem("Minimize", action: #selector(NSWindow.performMiniaturize(_:)), key: "m"))
         windowMenu.addItem(makeResponderItem("Zoom", action: #selector(NSWindow.performZoom(_:)), key: ""))
         windowMenu.addItem(.separator())
+        windowMenu.addItem(makeItem("Video Studio", action: #selector(cmdOpenVideoStudio), key: "e", modifiers: [.command, .shift]))
         windowMenu.addItem(makeItem("Capture History", action: #selector(cmdOpenHistory), key: ""))
         windowMenu.addItem(makeItem("Clipboard History", action: #selector(cmdOpenClipboardHistory), key: ""))
         windowMenu.addItem(makeItem("Restore Last Capture", action: #selector(cmdRestoreLast), key: ""))
@@ -320,6 +322,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         menu.addItem(makeItem("Catch Studio — Screen + Loom Bubble...", action: #selector(cmdOpenLoomStudio), key: ""))
         menu.addItem(makeItem("Catch Studio — Dual 4K ISO (Clean Screen + 4K Cam + WAV)...", action: #selector(cmdOpenDualISOStudio), key: ""))
         menu.addItem(makeItem("Catch Studio — Podcast Camera (Full 4K Cam + Teleprompter + WAV)...", action: #selector(cmdOpenPodcastCameraStudio), key: ""))
+        menu.addItem(makeItem("Video Studio…", action: #selector(cmdOpenVideoStudio), key: "e", modifiers: [.command, .shift]))
         menu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
         menu.addItem(makeItem("Import Brand Folder…", action: #selector(cmdImportBrandFolder), key: ""))
         menu.addItem(makeItem("Toggle Teleprompter", action: #selector(cmdToggleTeleprompter), key: ""))
@@ -404,6 +407,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         }
     }
     @objc private func cmdOpenAnnotate() { openFileForAnnotate() }
+    @objc private func cmdOpenVideoStudio() { VideoStudioHomeWindowController.shared.show() }
     @objc private func cmdImportVideoEpisode() { importVideoEpisodeFromPanel() }
     @objc private func cmdImportBrandFolder() { importBrandFolderFromPanel() }
     @objc private func cmdOpenFromClipboard() { AnnotateWindowController.openFromClipboard() }

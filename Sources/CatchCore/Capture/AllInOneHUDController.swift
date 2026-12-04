@@ -16,7 +16,7 @@ public final class AllInOneHUDController {
             }
 
             let screen = CaptureEngine.shared.resolveScreen(displayIndex: displayIndex)
-            let width: CGFloat = min(940, max(820, screen.visibleFrame.width - 32))
+            let width: CGFloat = min(1020, max(880, screen.visibleFrame.width - 32))
             let height: CGFloat = 132
             let frame = CGRect(
                 x: screen.frame.midX - width / 2,
@@ -147,6 +147,10 @@ private struct AllInOneHUDView: View {
                     hudButton("Podcast", systemImage: "camera.aperture", shortcut: "4K") {
                         onDismiss()
                         ScreenRecordingStudio.shared.presentStudio(captureMode: .cameraOnly, exportWAVStems: true)
+                    }
+                    hudButton("Studio", systemImage: "sparkles.tv", shortcut: "⌘⇧E") {
+                        onDismiss()
+                        VideoStudioHomeWindowController.shared.show()
                     }
                     hudButton("OCR", systemImage: "text.viewfinder", shortcut: "⌥2") {
                         onDismiss()

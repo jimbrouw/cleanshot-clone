@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,6 +10,7 @@ public final class PodcastClipsSheetModel: ObservableObject {
     public let editEngine: CatchEditEngine
     public let brandKitStore: BrandKitStore
     public let pipeline: ClipPipelineEngine
+    public let auditionPlayer: AVPlayer
 
     @Published public var brandKits: [BrandKit] = []
     @Published public var selectedBrandKitSlug: String = ""
@@ -18,6 +21,14 @@ public final class PodcastClipsSheetModel: ObservableObject {
     @Published public var maxDurationSeconds: Double = 65.0
     @Published public var renderQuality: String = "standard"
     @Published public var includeHorizontal: Bool = false
+
+    // Inline Clip Audition & Visual Crop Preview State
+    @Published public var selectedClipID: String?
+    @Published public var auditionPlayhead: Double = 0.0
+    @Published public var isAuditionPlaying: Bool = false
+    @Published public var activeAuditionEnd: Double?
+    @Published public var cropPreviewCache: [String: VisualCropPreviewPair] = [:]
+    @Published public var loadingCropPreviewClipID: String?
 
     @Published public var isBusy: Bool = false
     @Published public var progressValue: Double = 0.0
@@ -36,6 +47,8 @@ public final class PodcastClipsSheetModel: ObservableObject {
     @Published public var newKitMusicPath: String = ""
     @Published public var newKitMusicGainDB: Double = -18.0
 
+    private var timeObserver: Any?
+
     public init(
         primaryVideoURL: URL,
         editEngine: CatchEditEngine,
@@ -50,8 +63,33 @@ public final class PodcastClipsSheetModel: ObservableObject {
             editEngine: editEngine,
             brandKitStore: brandKitStore
         )
+        self.auditionPlayer = AVPlayer(url: primaryVideoURL)
+
+        timeObserver = auditionPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            let sec = time.seconds
+            Task { @MainActor [weak self] in
+                guard let self, sec.isFinite else { return }
+                self.auditionPlayhead = max(0, sec)
+                self.isAuditionPlaying = (self.auditionPlayer.timeControlStatus == .playing)
+                if let stopAt = self.activeAuditionEnd, sec >= stopAt, self.auditionPlayer.timeControlStatus == .playing {
+                    self.auditionPlayer.pause()
+                    self.isAuditionPlaying = false
+                }
+            }
+        }
+
         reloadBrandKits(preferredSlug: initialBrandKitSlug)
         loadExistingSidecarState()
+    }
+
+    deinit {
+        if let timeObserver {
+            auditionPlayer.removeTimeObserver(timeObserver)
+        }
+        auditionPlayer.pause()
     }
 
     public var projectDir: URL {
@@ -61,6 +99,106 @@ public final class PodcastClipsSheetModel: ObservableObject {
     public var selectedBrandKit: BrandKit? {
         brandKits.first { $0.slug == selectedBrandKitSlug }
     }
+
+    public var selectedClip: ClipCandidate? {
+        guard let clips = plan?.clips else { return nil }
+        if let id = selectedClipID, let match = clips.first(where: { $0.id == id }) {
+            return match
+        }
+        return clips.first
+    }
+
+    // MARK: - Audition & Boundary Seam Helpers
+
+    public static func boundaryAuditionRange(for clip: ClipCandidate, leadInSeconds: Double = 2.0, checkOutBoundary: Bool = false) -> (start: Double, end: Double) {
+        if checkOutBoundary {
+            let start = max(clip.snappedStart, clip.snappedEnd - leadInSeconds)
+            let end = clip.snappedEnd + 0.35
+            return (start, max(start + 0.5, end))
+        } else {
+            let start = max(0, clip.snappedStart - leadInSeconds)
+            let end = min(clip.snappedEnd, clip.snappedStart + 2.5)
+            return (start, max(start + 0.5, end))
+        }
+    }
+
+    public static func midpointTimestamp(for clip: ClipCandidate) -> Double {
+        max(0, (clip.snappedStart + clip.snappedEnd) * 0.5)
+    }
+
+    public func selectAndAuditionClip(_ clip: ClipCandidate, autoPlay: Bool = true) {
+        selectedClipID = clip.id
+        activeAuditionEnd = clip.snappedEnd
+        let target = CMTime(seconds: max(0, clip.snappedStart), preferredTimescale: 600)
+        auditionPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        auditionPlayhead = clip.snappedStart
+        if autoPlay {
+            auditionPlayer.play()
+            isAuditionPlaying = true
+        }
+        loadCropPreviewsIfNeeded(for: clip)
+    }
+
+    public func playBoundarySeam(for clip: ClipCandidate, checkOutBoundary: Bool = false) {
+        selectedClipID = clip.id
+        let range = Self.boundaryAuditionRange(for: clip, leadInSeconds: 2.0, checkOutBoundary: checkOutBoundary)
+        activeAuditionEnd = range.end
+        let target = CMTime(seconds: range.start, preferredTimescale: 600)
+        auditionPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        auditionPlayhead = range.start
+        auditionPlayer.play()
+        isAuditionPlaying = true
+        statusText = checkOutBoundary
+            ? "Auditioning \(clip.id.uppercased()) out-seam (\(HyperFramesFrameMarker.formatTimecode(range.start)) → \(HyperFramesFrameMarker.formatTimecode(range.end)))."
+            : "Auditioning \(clip.id.uppercased()) in-seam (-2s lead-in: \(HyperFramesFrameMarker.formatTimecode(range.start)))."
+        loadCropPreviewsIfNeeded(for: clip)
+    }
+
+    public func toggleAuditionPlayPause() {
+        if auditionPlayer.timeControlStatus == .playing {
+            auditionPlayer.pause()
+            isAuditionPlaying = false
+        } else {
+            if let clip = selectedClip {
+                if auditionPlayhead < clip.snappedStart || auditionPlayhead >= clip.snappedEnd - 0.05 {
+                    selectAndAuditionClip(clip, autoPlay: true)
+                    return
+                }
+                activeAuditionEnd = clip.snappedEnd
+            }
+            auditionPlayer.play()
+            isAuditionPlaying = true
+        }
+    }
+
+    public func stopAuditionPlayback() {
+        auditionPlayer.pause()
+        isAuditionPlaying = false
+    }
+
+    public func loadCropPreviewsIfNeeded(for clip: ClipCandidate) {
+        guard cropPreviewCache[clip.id] == nil else { return }
+        let mid = Self.midpointTimestamp(for: clip)
+        let url = primaryVideoURL
+        let clipID = clip.id
+        loadingCropPreviewClipID = clipID
+        Task {
+            let pair = await VisualCropPreviewService.shared.generatePreviewPair(
+                for: url,
+                at: mid,
+                canvasWidth: 216,
+                canvasHeight: 384
+            )
+            if let pair {
+                self.cropPreviewCache[clipID] = pair
+            }
+            if self.loadingCropPreviewClipID == clipID {
+                self.loadingCropPreviewClipID = nil
+            }
+        }
+    }
+
+    // MARK: - Brand Kit & Sidecar State
 
     public func reloadBrandKits(preferredSlug: String? = nil) {
         brandKits = brandKitStore.listKits(seedStarterIfEmpty: true)
@@ -76,6 +214,10 @@ public final class PodcastClipsSheetModel: ObservableObject {
             plan = loadedPlan
             if let kitSlug = loadedPlan.brandKitID, brandKits.contains(where: { $0.slug == kitSlug }) {
                 selectedBrandKitSlug = kitSlug
+            }
+            if let first = loadedPlan.clips.first {
+                selectedClipID = first.id
+                loadCropPreviewsIfNeeded(for: first)
             }
         }
         if let summary = try? pipeline.loadRenderSummary(in: projectDir) {
@@ -219,9 +361,13 @@ public final class PodcastClipsSheetModel: ObservableObject {
                 }
                 await MainActor.run {
                     self.plan = scored
+                    self.cropPreviewCache.removeAll()
                     self.isBusy = false
                     self.progressValue = 1.0
-                    self.statusText = "Scored \(scored.clips.count) candidate clip(s). Review and approve before rendering."
+                    self.statusText = "Scored \(scored.clips.count) candidate clip(s). Click any clip to audition & pick crop."
+                    if let first = scored.clips.first {
+                        self.selectAndAuditionClip(first, autoPlay: false)
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -255,6 +401,7 @@ public final class PodcastClipsSheetModel: ObservableObject {
             errorMessage = "Select or create a Brand Kit first ('No Brand, No Edit' safeguard)."
             return
         }
+        stopAuditionPlayback()
         isBusy = true
         progressValue = 0.05
         errorMessage = nil
@@ -364,36 +511,79 @@ public final class PodcastClipsSheetModel: ObservableObject {
     }
 }
 
+// MARK: - Split-Layout Visual Audition & Crop Curation Sheet
+
 public struct PodcastClipsSheetView: View {
     @ObservedObject var model: PodcastClipsSheetModel
     @Environment(\.dismiss) private var dismiss
+    @State private var inspectedStillPath: String?
 
     public init(model: PodcastClipsSheetModel) {
         self.model = model
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             headerSection
             brandKitBar
             if model.showingNewKitEditor {
                 newKitInlineForm
             }
             scorerControlsBar
-            clipCandidatesSection
+
+            HSplitView {
+                // Left Pane: Scored Candidate Clips
+                clipCandidatesSection
+                    .frame(minWidth: 440, idealWidth: 520, maxWidth: .infinity)
+
+                // Right Pane: Inline Clip Audition Player + Visual 9:16 Crop Cards + Inline Hook Title
+                clipAuditionInspectorPane
+                    .frame(minWidth: 430, idealWidth: 490, maxWidth: .infinity)
+            }
+            .frame(minHeight: 360)
+
             if let summary = model.renderSummary, !summary.outcomes.isEmpty {
                 renderedOutcomesSection(summary)
             }
             footerBar
         }
         .padding(18)
-        .frame(minWidth: 820, minHeight: 620)
+        .frame(minWidth: 1080, minHeight: 720)
+        .onDisappear {
+            model.stopAuditionPlayback()
+        }
         .sheet(isPresented: $model.showingFolderImportSheet) {
             if let scan = model.pendingFolderScan {
                 BrandFolderImportSheetView(scan: scan, brandKitStore: model.brandKitStore) { savedKit in
                     model.reloadBrandKits(preferredSlug: savedKit.slug)
                     model.statusText = "Imported Brand Kit '\(savedKit.name)' from folder."
                 }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { inspectedStillPath != nil },
+            set: { if !$0 { inspectedStillPath = nil } }
+        )) {
+            if let path = inspectedStillPath, let img = NSImage(contentsOfFile: path) {
+                VStack(spacing: 12) {
+                    HStack {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(.headline)
+                        Spacer()
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                        }
+                        .controlSize(.small)
+                        Button("Close") { inspectedStillPath = nil }
+                            .keyboardShortcut(.cancelAction)
+                    }
+                    Image(nsImage: img)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: 460, maxHeight: 620)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .padding(18)
             }
         }
     }
@@ -403,15 +593,18 @@ public struct PodcastClipsSheetView: View {
     private var headerSection: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Podcast → 9:16 Branded Clips", systemImage: "film.stack")
+                Label("Podcast → 9:16 Branded Clips Studio", systemImage: "film.stack")
                     .font(.title3.weight(.semibold))
                 Text(model.primaryVideoURL.lastPathComponent)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Close") { dismiss() }
-                .keyboardShortcut(.cancelAction)
+            Button("Close") {
+                model.stopAuditionPlayback()
+                dismiss()
+            }
+            .keyboardShortcut(.cancelAction)
         }
     }
 
@@ -419,13 +612,19 @@ public struct PodcastClipsSheetView: View {
 
     private var brandKitBar: some View {
         HStack(spacing: 10) {
+            if let kit = model.selectedBrandKit {
+                HStack(spacing: 3) {
+                    Circle().fill(Color(catchHex: kit.primaryColor)).frame(width: 11, height: 11)
+                    Circle().fill(Color(catchHex: kit.accentColor)).frame(width: 11, height: 11)
+                }
+            }
             Text("Brand Kit")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
             Picker("Brand Kit", selection: $model.selectedBrandKitSlug) {
                 ForEach(model.brandKits) { kit in
-                    Text("\(kit.name) (\(kit.cropMode))").tag(kit.slug)
+                    Text("\(kit.name) (\(kit.cropModeDisplayLabel))").tag(kit.slug)
                 }
             }
             .labelsHidden()
@@ -527,7 +726,7 @@ public struct PodcastClipsSheetView: View {
         }
     }
 
-    // MARK: - Candidate Clips List
+    // MARK: - Left Pane: Candidate Clips List
 
     private var clipCandidatesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -553,7 +752,6 @@ public struct PodcastClipsSheetView: View {
                     }
                     .padding(.vertical, 2)
                 }
-                .frame(minHeight: 190, maxHeight: 260)
             } else {
                 VStack(spacing: 6) {
                     Text("No moments scored yet.")
@@ -561,17 +759,20 @@ public struct PodcastClipsSheetView: View {
                     Text("Click \"Score Episode Moments\" to rank self-contained 20–65s clips with waveform-snapped boundaries.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
-                .frame(maxWidth: .infinity, minHeight: 140)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.06)))
             }
         }
+        .padding(.trailing, 8)
     }
 
     private func clipRow(_ clip: ClipCandidate, fps: Double) -> some View {
         let tcIn = ClipPipelineEngine.formatPremiereTimecode(clip.snappedStart, fps: fps)
         let tcOut = ClipPipelineEngine.formatPremiereTimecode(clip.snappedEnd, fps: fps)
-        let effectiveCrop = clip.cropMode ?? model.selectedBrandKit?.cropMode ?? "zoom_to_speaker"
+        let isSelected = model.selectedClip?.id == clip.id
 
         return HStack(alignment: .top, spacing: 10) {
             Toggle("", isOn: Binding(
@@ -589,26 +790,18 @@ public struct PodcastClipsSheetView: View {
                 HStack(spacing: 6) {
                     Text(clip.id.uppercased())
                         .font(.caption2.monospaced().weight(.bold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                     Text(clip.title)
                         .font(.callout.weight(.semibold))
                         .lineLimit(1)
-                    Text(String(format: "Score %.0f", clip.score))
+                    Text(String(format: "%.0f", clip.score))
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Capsule().fill(Color.accentColor.opacity(0.18)))
-                    if clip.tightBoundaryWarning {
-                        Text("tight — check audio")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.orange.opacity(0.16)))
-                    }
                     Spacer()
-                    Text("\(tcIn) → \(tcOut) (\(String(format: "%.1fs", clip.durationSeconds)))")
-                        .font(.caption2.monospaced())
+                    Text(String(format: "%.1fs", clip.durationSeconds))
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
 
@@ -617,51 +810,257 @@ public struct PodcastClipsSheetView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(2)
 
-                HStack(spacing: 8) {
-                    if !clip.reasons.isEmpty {
-                        Text(clip.reasons.joined(separator: " · "))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Picker("Crop", selection: Binding(
-                        get: { effectiveCrop },
-                        set: { newCrop in
-                            var copy = clip
-                            copy.cropMode = newCrop
-                            model.updateClip(copy)
+                HStack(spacing: 6) {
+                    Text("\(tcIn) → \(tcOut)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+
+                    if clip.tightBoundaryWarning {
+                        Button {
+                            model.playBoundarySeam(for: clip, checkOutBoundary: false)
+                        } label: {
+                            Label("tight — Play Boundary (-2s)", systemImage: "waveform.path.ecg")
+                                .font(.caption2.weight(.bold))
                         }
-                    )) {
-                        Text("Zoom").tag("zoom_to_speaker")
-                        Text("Blur-Pad").tag("blur_pad")
-                        Text("Center").tag("center_fill")
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                        .help("Play 2 seconds before the snapped cut seam to verify clean audio")
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                    .controlSize(.mini)
+
+                    Spacer()
+
+                    Button {
+                        model.selectAndAuditionClip(clip, autoPlay: true)
+                    } label: {
+                        Image(systemName: isSelected && model.isAuditionPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Audition snapped clip window")
                 }
             }
         }
         .padding(9)
         .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(clip.approved ? Color.accentColor.opacity(0.06) : Color.secondary.opacity(0.05))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.13) : (clip.approved ? Color.accentColor.opacity(0.05) : Color.secondary.opacity(0.04)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.18), lineWidth: isSelected ? 1.5 : 1)
+                )
         )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .onTapGesture {
+            model.selectAndAuditionClip(clip, autoPlay: true)
+        }
     }
 
-    // MARK: - Rendered Outcomes & QA Stills
+    // MARK: - Right Pane: Inline Clip Audition Player + Side-by-Side 9:16 Visual Crop Cards + Editable Hook Title
+
+    private var clipAuditionInspectorPane: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let clip = model.selectedClip {
+                    let effectiveCrop = clip.cropMode ?? model.selectedBrandKit?.cropMode ?? "zoom_to_speaker"
+                    let previews = model.cropPreviewCache[clip.id]
+
+                    // 1. Inline Clip Audition Player
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Clip Audition · \(clip.id.uppercased())", systemImage: "play.rectangle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(HyperFramesFrameMarker.formatTimecode(model.auditionPlayhead)) / \(HyperFramesFrameMarker.formatTimecode(clip.snappedEnd))")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        CinemaAVPlayerView(player: model.auditionPlayer, showsControls: false)
+                            .frame(height: 196)
+                            .background(Color.black)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onTapGesture { model.toggleAuditionPlayPause() }
+
+                        // Snapped window progress bar
+                        let clipDur = max(0.1, clip.snappedEnd - clip.snappedStart)
+                        let pct = min(max(0, (model.auditionPlayhead - clip.snappedStart) / clipDur), 1)
+                        ProgressView(value: pct)
+                            .tint(.accentColor)
+
+                        HStack(spacing: 8) {
+                            Button {
+                                model.toggleAuditionPlayPause()
+                            } label: {
+                                Label(model.isAuditionPlaying ? "Pause" : "Play Clip", systemImage: model.isAuditionPlaying ? "pause.fill" : "play.fill")
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+
+                            Button {
+                                model.playBoundarySeam(for: clip, checkOutBoundary: false)
+                            } label: {
+                                Label("Play Boundary (-2s)", systemImage: "gobackward")
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            .tint(clip.tightBoundaryWarning ? .orange : nil)
+                            .help("Audition 2 seconds leading into the clip's snapped In cut")
+
+                            Button("Out Seam (-2s)") {
+                                model.playBoundarySeam(for: clip, checkOutBoundary: true)
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            .help("Audition the last 2 seconds leading through the clip's snapped Out cut")
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
+
+                    // 2. Inline Editable Hook Title & Hook Text
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Hook Title & Opening Line (editable)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        TextField("Clip / Hook Title", text: Binding(
+                            get: { clip.title },
+                            set: { newVal in
+                                var copy = clip
+                                copy.title = newVal
+                                model.updateClip(copy)
+                            }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.callout.weight(.semibold))
+
+                        TextField("3-second Hook Card text", text: Binding(
+                            get: { clip.hookText },
+                            set: { newVal in
+                                var copy = clip
+                                copy.hookText = newVal
+                                model.updateClip(copy)
+                            }
+                        ))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    }
+
+                    // 3. Live Side-by-Side 9:16 Zoom vs Blur-Pad Midpoint Previews
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Label("9:16 Crop Preview (Midpoint \(HyperFramesFrameMarker.formatTimecode(PodcastClipsSheetModel.midpointTimestamp(for: clip))))", systemImage: "crop")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("Click to select")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: 10) {
+                            clipCropCard(
+                                clip: clip,
+                                mode: "zoom_to_speaker",
+                                title: "Zoom to Speaker",
+                                selected: effectiveCrop == "zoom_to_speaker",
+                                image: previews?.zoomToSpeakerImage
+                            )
+                            clipCropCard(
+                                clip: clip,
+                                mode: "blur_pad",
+                                title: "Blur-Pad",
+                                selected: effectiveCrop == "blur_pad",
+                                image: previews?.blurPadImage
+                            )
+                        }
+                    }
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "play.rectangle.on.rectangle")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary)
+                        Text("Select a scored clip candidate to audition its snapped window and compare 9:16 Zoom vs Blur-Pad crops.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 300)
+                    .padding()
+                }
+            }
+            .padding(.leading, 10)
+        }
+    }
+
+    private func clipCropCard(
+        clip: ClipCandidate,
+        mode: String,
+        title: String,
+        selected: Bool,
+        image: NSImage?
+    ) -> some View {
+        Button {
+            var copy = clip
+            copy.cropMode = mode
+            model.updateClip(copy)
+        } label: {
+            VStack(spacing: 5) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black)
+                    if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .aspectRatio(9.0 / 16.0, contentMode: .fit)
+                    } else if model.loadingCropPreviewClipID == clip.id {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                    } else {
+                        Image(systemName: "person.crop.rectangle")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(height: 158)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                HStack(spacing: 4) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.caption2)
+                        .foregroundStyle(selected ? Color.accentColor : .secondary)
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+            }
+            .padding(7)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(selected ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: selected ? 1.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Rendered Outcomes & Clickable QA Verification Stills
 
     private func renderedOutcomesSection(_ summary: ClipBatchRenderSummary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Rendered Clips (\(summary.passedCount) passed · \(summary.blockedByQACount) blocked by QA)")
+            Text("Rendered Clips & QA Verification Stills (\(summary.passedCount) passed · \(summary.blockedByQACount) blocked by QA)")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(summary.outcomes, id: \.mp4Path) { outcome in
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 Text("\(outcome.clipID) · \(outcome.aspectRatio)")
                                     .font(.caption.weight(.bold))
@@ -673,6 +1072,27 @@ public struct PodcastClipsSheetView: View {
                             Text("\(outcome.cropMode) · \(String(format: "%.1fs", outcome.durationSeconds ?? 0))")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+
+                            if !outcome.cardStillPaths.isEmpty {
+                                HStack(spacing: 4) {
+                                    ForEach(outcome.cardStillPaths.prefix(3), id: \.self) { stillPath in
+                                        if let img = NSImage(contentsOfFile: stillPath) {
+                                            Button {
+                                                inspectedStillPath = stillPath
+                                            } label: {
+                                                Image(nsImage: img)
+                                                    .resizable()
+                                                    .aspectRatio(contentMode: .fill)
+                                                    .frame(width: 48, height: 64)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Inspect QA verification still: \(URL(fileURLWithPath: stillPath).lastPathComponent)")
+                                        }
+                                    }
+                                }
+                            }
+
                             HStack(spacing: 6) {
                                 Button("Open in Studio") {
                                     model.openClipInHyperFramesStudio(outcome)
@@ -683,16 +1103,10 @@ public struct PodcastClipsSheetView: View {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: outcome.mp4Path)])
                                 }
                                 .controlSize(.mini)
-                                if let firstStill = outcome.cardStillPaths.first {
-                                    Button("Stills (\(outcome.cardStillPaths.count))") {
-                                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: firstStill)])
-                                    }
-                                    .controlSize(.mini)
-                                }
                             }
                         }
                         .padding(8)
-                        .frame(width: 240)
+                        .frame(width: 248)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
                     }
                 }

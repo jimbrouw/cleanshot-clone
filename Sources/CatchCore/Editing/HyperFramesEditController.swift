@@ -94,6 +94,129 @@ public final class CancellableProcessExecutor: EditCommandExecutor, @unchecked S
             stderr: String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         )
     }
+
+    /// Executes a long-running CLI subprocess (e.g., `claude` or `codex`) while streaming stdout/stderr lines
+    /// live to `onOutputLine` and supporting immediate termination via `cancelActiveProcess()`.
+    public func executeStreaming(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        environment: [String: String],
+        timeoutSeconds: TimeInterval,
+        onOutputLine: @escaping @Sendable (String) -> Void
+    ) -> RuntimeProbeOutput? {
+        if isCancelled { return nil }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.environment = environment
+        if let workingDirectory {
+            process.currentDirectoryURL = workingDirectory
+        }
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let outputLock = NSLock()
+        var stdoutAll = Data()
+        var stderrAll = Data()
+        var stdoutLineBuf = Data()
+        var stderrLineBuf = Data()
+
+        func flushLines(from buffer: inout Data, prefix: String = "") {
+            while let nlIdx = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer[..<nlIdx]
+                buffer.removeSubrange(...nlIdx)
+                let text = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    onOutputLine(prefix.isEmpty ? text : "\(prefix)\(text)")
+                }
+            }
+        }
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            outputLock.lock()
+            stdoutAll.append(chunk)
+            stdoutLineBuf.append(chunk)
+            flushLines(from: &stdoutLineBuf)
+            outputLock.unlock()
+        }
+
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            guard !chunk.isEmpty else { return }
+            outputLock.lock()
+            stderrAll.append(chunk)
+            stderrLineBuf.append(chunk)
+            flushLines(from: &stderrLineBuf, prefix: "[stderr] ")
+            outputLock.unlock()
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in done.signal() }
+
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            return nil
+        }
+        activeProcess = process
+        lock.unlock()
+
+        defer {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            lock.lock()
+            if activeProcess === process { activeProcess = nil }
+            lock.unlock()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            process.terminate()
+            _ = done.wait(timeout: .now() + 1.0)
+            return nil
+        }
+
+        if isCancelled { return nil }
+
+        // Drain any trailing bytes not terminated by newline
+        let trailingOut = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let trailingErr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        outputLock.lock()
+        stdoutAll.append(trailingOut)
+        stdoutLineBuf.append(trailingOut)
+        if !stdoutLineBuf.isEmpty {
+            let tail = String(decoding: stdoutLineBuf, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { onOutputLine(tail) }
+        }
+        stderrAll.append(trailingErr)
+        stderrLineBuf.append(trailingErr)
+        if !stderrLineBuf.isEmpty {
+            let tail = String(decoding: stderrLineBuf, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { onOutputLine("[stderr] \(tail)") }
+        }
+        let finalOut = String(decoding: stdoutAll, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalErr = String(decoding: stderrAll, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        outputLock.unlock()
+
+        return RuntimeProbeOutput(
+            exitCode: process.terminationStatus,
+            stdout: finalOut,
+            stderr: finalErr
+        )
+    }
 }
 
 // MARK: - Presets, Version Selection & Job State
@@ -253,26 +376,46 @@ public final class HyperFramesEditController: ObservableObject {
     public let engine: CatchEditEngine
     public let historyStore: HistoryStore
     public let runtime: VideoEditingRuntime
-    private let cancellableExecutor: CancellableProcessExecutor?
+    internal let cancellableExecutor: CancellableProcessExecutor?
 
     @Published public private(set) var doctorReport: VideoEditingDoctorReport?
     @Published public private(set) var checkingDoctor = false
     @Published public private(set) var versions: [EditedTakeVersion] = []
     @Published public var selectedVersion: ReviewTakeVersionSelection = .rawTake
     @Published public var customInstructions: String = ""
-    @Published public private(set) var jobState: HyperFramesJobState = .idle
-    @Published public private(set) var jobLogs: [String] = []
-    @Published public private(set) var activeProjectDir: URL?
-    @Published public private(set) var lastReviewCanvasURL: URL?
-    @Published public private(set) var lastMCPPrompt: String?
-    @Published public private(set) var lastRawTakeQAResult: (verdict: String, reportPath: String)?
-    @Published public private(set) var frameMarkers: [HyperFramesFrameMarker] = []
+    @Published public internal(set) var jobState: HyperFramesJobState = .idle
+    @Published public internal(set) var jobLogs: [String] = []
+    @Published public internal(set) var activeProjectDir: URL?
+    @Published public internal(set) var lastReviewCanvasURL: URL?
+    @Published public internal(set) var lastMCPPrompt: String?
+    @Published public internal(set) var lastRawTakeQAResult: (verdict: String, reportPath: String)?
+    @Published public internal(set) var frameMarkers: [HyperFramesFrameMarker] = []
+
+    // Video Studio UX v2 State (Skill Lanes, Stage Stepper, Revision Ledger, Storyboard, Transcript & QA)
+    @Published public var selectedSkillLane: SkillLaneID = .autoFullEdit
+    @Published public var selectedBrandKitSlug: String = ""
+    @Published public var referenceReelInput: String = ""
+    @Published public var selectedCropMode: String = "zoom_to_speaker"
+    @Published public var targetAspectRatio: String = "9:16"
+    @Published public var preferredAgentCLI: VideoEditingToolID? = nil
+    @Published public internal(set) var stageSnapshots: [StudioStageSnapshot] = StudioPipelineStageID.allCases.map {
+        StudioStageSnapshot(stage: $0, status: .pending)
+    }
+    @Published public internal(set) var revisionLedger: RevisionLedgerDocument = RevisionLedgerDocument()
+    @Published public internal(set) var projectState: CatchEditProjectState?
+    @Published public internal(set) var edl: CatchEDLFile?
+    @Published public internal(set) var sourceWords: [TranscriptWord] = []
+    @Published public internal(set) var outputWords: [TranscriptWord] = []
+    @Published public internal(set) var storyboardBeats: [StudioBeatItem] = []
+    @Published public internal(set) var editorSummaryNotes: [StudioEditorSummaryNote] = []
+    @Published public internal(set) var parsedQAReport: ParsedQAReport?
+    @Published public internal(set) var brandKits: [BrandKit] = []
 
     /// Invoked whenever a version switch or newly rendered version changes the playback URL.
     public var onSelectPlaybackURL: ((URL) -> Void)?
 
-    private var activeTask: Task<Void, Never>?
-    private var jobToken = UUID()
+    internal var activeTask: Task<Void, Never>?
+    internal var jobToken = UUID()
 
     public init(
         bundle: RecordedTakeBundle,
@@ -303,6 +446,7 @@ public final class HyperFramesEditController: ObservableObject {
         }
         reloadFrameMarkers()
         reloadVersions()
+        refreshStudioWorkspaceState()
     }
 
     deinit {
@@ -380,6 +524,7 @@ public final class HyperFramesEditController: ObservableObject {
         selectedVersion = selection
         let target = playbackURL(for: selection, rawFallback: rawFallback)
         onSelectPlaybackURL?(target)
+        refreshParsedQAReport()
     }
 
     // MARK: - Cancel & Logging
@@ -394,7 +539,7 @@ public final class HyperFramesEditController: ObservableObject {
         jobState = .cancelled("Edit cancelled. Raw take is unchanged.")
     }
 
-    private func appendLog(_ message: String) {
+    internal func appendLog(_ message: String) {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         jobLogs.append("[\(formatter.string(from: Date()))] \(message)")
@@ -649,6 +794,7 @@ public final class HyperFramesEditController: ObservableObject {
 
         reloadVersions()
         selectVersion(.editedVersion(renderResult.version), rawFallback: primaryURL)
+        refreshStudioWorkspaceState()
         appendLog("Switched playback to \(renderResult.version). Raw take untouched.")
         let verdictSuffix = qaVerdict.map { " · QA: \($0)" } ?? ""
         jobState = .completed("Created \(renderResult.version)\(verdictSuffix)")
@@ -813,7 +959,7 @@ public final class HyperFramesEditController: ObservableObject {
         }
     }
 
-    private func autoImportLatestUnregisteredRender(in projectDir: URL, notes: String) throws -> EditedTakeVersion? {
+    internal func autoImportLatestUnregisteredRender(in projectDir: URL, notes: String) throws -> EditedTakeVersion? {
         let rendersDir = CatchEditEngine.rendersDirURL(in: projectDir)
         let files = ((try? FileManager.default.contentsOfDirectory(at: rendersDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.pathExtension.lowercased() == "mp4" }
@@ -1134,18 +1280,18 @@ public final class HyperFramesEditController: ObservableObject {
 
     // MARK: - Concurrency Helpers
 
-    private func checkNotCancelled(_ token: UUID) throws {
+    internal func checkNotCancelled(_ token: UUID) throws {
         if Task.isCancelled || jobToken != token || (cancellableExecutor?.isCancelled == true) {
             throw CancellationError()
         }
     }
 
-    private func updateProgress(_ token: UUID, title: String, step: String, progress: Double) {
+    internal func updateProgress(_ token: UUID, title: String, step: String, progress: Double) {
         guard jobToken == token else { return }
         jobState = .running(title: title, step: step, progress: progress)
     }
 
-    private func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    internal func runBlocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -1157,7 +1303,7 @@ public final class HyperFramesEditController: ObservableObject {
         }
     }
 
-    private func runBlockingNoThrow<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    internal func runBlockingNoThrow<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(returning: work())

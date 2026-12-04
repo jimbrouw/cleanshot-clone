@@ -18,6 +18,8 @@ public enum VideoEditingToolID: String, Codable, CaseIterable, Hashable, Sendabl
     case python3
     case whisper
     case videoQA = "video_qa"
+    case claude
+    case codex
 
     public var displayName: String {
         switch self {
@@ -30,6 +32,8 @@ public enum VideoEditingToolID: String, Codable, CaseIterable, Hashable, Sendabl
         case .python3: return "Python 3.10+"
         case .whisper: return "Whisper Transcriber"
         case .videoQA: return "Video QA Engine"
+        case .claude: return "Claude Code CLI"
+        case .codex: return "Codex CLI"
         }
     }
 
@@ -242,6 +246,8 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
     public var python3Path: String?
     public var whisperPath: String?
     public var videoQAPath: String?
+    public var claudePath: String?
+    public var codexPath: String?
 
     public init(
         toolkitRootPath: String? = nil,
@@ -252,7 +258,9 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
         ffprobePath: String? = nil,
         python3Path: String? = nil,
         whisperPath: String? = nil,
-        videoQAPath: String? = nil
+        videoQAPath: String? = nil,
+        claudePath: String? = nil,
+        codexPath: String? = nil
     ) {
         self.toolkitRootPath = toolkitRootPath
         self.nodePath = nodePath
@@ -263,6 +271,8 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
         self.python3Path = python3Path
         self.whisperPath = whisperPath
         self.videoQAPath = videoQAPath
+        self.claudePath = claudePath
+        self.codexPath = codexPath
     }
 
     public subscript(_ id: VideoEditingToolID) -> String? {
@@ -278,6 +288,8 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
             case .python3: raw = python3Path
             case .whisper: raw = whisperPath
             case .videoQA: raw = videoQAPath
+            case .claude: raw = claudePath
+            case .codex: raw = codexPath
             }
             let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? nil : trimmed
@@ -295,6 +307,8 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
             case .python3: python3Path = cleaned
             case .whisper: whisperPath = cleaned
             case .videoQA: videoQAPath = cleaned
+            case .claude: claudePath = cleaned
+            case .codex: codexPath = cleaned
             }
         }
     }
@@ -311,6 +325,22 @@ public protocol VideoEditingRuntime: Sendable {
     func diagnose() -> VideoEditingDoctorReport
     func resolve(_ tool: VideoEditingToolID) -> ResolvedRuntimeTool
     func subprocessEnvironment() -> [String: String]
+}
+
+public extension VideoEditingRuntime {
+    func availableAgentCLIs() -> [ResolvedRuntimeTool] {
+        [VideoEditingToolID.claude, .codex]
+            .map { resolve($0) }
+            .filter(\.isAvailable)
+    }
+
+    func preferredAgentCLI(preferred: VideoEditingToolID? = nil) -> ResolvedRuntimeTool? {
+        if let preferred, (preferred == .claude || preferred == .codex) {
+            let resolved = resolve(preferred)
+            if resolved.isAvailable { return resolved }
+        }
+        return availableAgentCLIs().first
+    }
 }
 
 // MARK: - Process Probing Abstraction (Offline-Only, Testable)
@@ -528,6 +558,10 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
             let toolkit = resolveToolkit(overrides: overrides)
             let node = resolveNode(overrides: overrides)
             return resolveVideoQA(overrides: overrides, toolkit: toolkit, node: node)
+        case .claude:
+            return resolveBinaryTool(id: .claude, names: ["claude"], envKeys: ["CLAUDE_BIN", "CLAUDE_PATH"], overrides: overrides)
+        case .codex:
+            return resolveBinaryTool(id: .codex, names: ["codex"], envKeys: ["CODEX_BIN", "CODEX_PATH"], overrides: overrides)
         }
     }
 
@@ -542,6 +576,8 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
         let python3 = resolvePython3(overrides: overrides)
         let whisper = resolveWhisper(overrides: overrides, hyperframes: hyperframes)
         let videoQA = resolveVideoQA(overrides: overrides, toolkit: toolkit, node: node)
+        let claude = resolveBinaryTool(id: .claude, names: ["claude"], envKeys: ["CLAUDE_BIN", "CLAUDE_PATH"], overrides: overrides)
+        let codex = resolveBinaryTool(id: .codex, names: ["codex"], envKeys: ["CODEX_BIN", "CODEX_PATH"], overrides: overrides)
 
         var checks: [RuntimeToolCheck] = []
         checks.append(makeToolkitCheck(toolkit, overrides: overrides))
@@ -553,10 +589,12 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
         checks.append(makePythonCheck(python3, overrides: overrides))
         checks.append(makeWhisperCheck(whisper, overrides: overrides))
         checks.append(makeVideoQACheck(videoQA, toolkit: toolkit, node: node, overrides: overrides))
+        checks.append(makeAgentCLICheck(claude, id: .claude, overrides: overrides))
+        checks.append(makeAgentCLICheck(codex, id: .codex, overrides: overrides))
 
         let missing = checks.compactMap(\.remediation)
         let hasMissingRequired = checks.contains { $0.requirement == .required && !$0.isAvailable }
-        let hasAnyProblem = checks.contains { !$0.isAvailable }
+        let hasAnyProblem = checks.contains { $0.requirement != .optional && !$0.isAvailable }
         let overall: RuntimeDoctorOverallStatus = hasMissingRequired ? .missingRequired : (hasAnyProblem ? .degraded : .ready)
 
         let toolkitOK = checks.first { $0.id == .toolkit }?.isAvailable ?? false
@@ -654,6 +692,9 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
         }
         add("~/.volta/bin", .systemPath)
         add("~/.fnm/current/bin", .systemPath)
+        add("~/.local/bin", .systemPath)
+        add("~/.claude/local", .systemPath)
+        add("~/.npm-global/bin", .systemPath)
         // Check NVM installed versions (newest first) if present
         let nvmRoot = ("~/.nvm/versions/node" as NSString).expandingTildeInPath
         if let entries = try? FileManager.default.contentsOfDirectory(atPath: nvmRoot) {
@@ -855,6 +896,11 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
             guard let output = prober.run(executable: path, arguments: ["-version"], workingDirectory: nil, environment: environment),
                   output.exitCode == 0 else { return nil }
             let firstLine = output.stdout.split(separator: "\n").first.map(String.init) ?? output.stdout
+            return RuntimeVersionParser.parseSemVer(from: firstLine)?.string ?? firstLine
+        case .claude, .codex:
+            guard let output = prober.run(executable: path, arguments: ["--version"], workingDirectory: nil, environment: environment),
+                  output.exitCode == 0 else { return nil }
+            let firstLine = output.combinedOutput.split(separator: "\n").first.map(String.init) ?? output.combinedOutput
             return RuntimeVersionParser.parseSemVer(from: firstLine)?.string ?? firstLine
         default:
             return nil
@@ -1286,6 +1332,34 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
             remediation: rem
         )
     }
+
+    private func makeAgentCLICheck(
+        _ tool: ResolvedRuntimeTool,
+        id: VideoEditingToolID,
+        overrides: VideoEditingRuntimeOverrides
+    ) -> RuntimeToolCheck {
+        let status: RuntimeToolStatus = tool.isAvailable ? .available : (overrides[id] != nil ? .misconfigured : .missing)
+        let diag: String
+        if tool.isAvailable {
+            diag = "\(id.displayName) ready at \(tool.path ?? "")."
+        } else if overrides[id] != nil {
+            diag = "Configured \(id.displayName) override path is not executable: \(overrides[id] ?? "")."
+        } else {
+            diag = "\(id.displayName) not installed (optional — enables 1-click in-app Skill Edit execution)."
+        }
+        return RuntimeToolCheck(
+            id: id,
+            displayName: id.displayName,
+            requirement: .optional,
+            status: status,
+            resolvedPath: tool.path,
+            version: tool.version,
+            minimumVersion: nil,
+            source: tool.source,
+            diagnostic: diag,
+            remediation: nil
+        )
+    }
 }
 
 // MARK: - Phase 2 Readiness: Bundled / Managed Catch.app Runtime Adapter
@@ -1344,7 +1418,7 @@ public final class BundledAppVideoEditingRuntime: VideoEditingRuntime, @unchecke
             }
             let missing = updatedChecks.compactMap(\.remediation)
             let hasMissingReq = updatedChecks.contains { $0.requirement == .required && !$0.isAvailable }
-            let hasAny = updatedChecks.contains { !$0.isAvailable }
+            let hasAny = updatedChecks.contains { $0.requirement != .optional && !$0.isAvailable }
             let overall: RuntimeDoctorOverallStatus = hasMissingReq ? .missingRequired : (hasAny ? .degraded : .ready)
             return VideoEditingDoctorReport(
                 runtimeKind: runtimeKind,

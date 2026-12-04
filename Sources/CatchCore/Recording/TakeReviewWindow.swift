@@ -5,26 +5,56 @@ import AVKit
 import Speech
 import UniformTypeIdentifiers
 
-/// Reviews a finalized take without modifying its source file.
+public struct TakeReviewLaunchOptions: Sendable {
+    public let initialLane: SkillLaneID?
+    public let initialBrandKitSlug: String?
+    public let initialReferenceReel: String?
+
+    public init(
+        initialLane: SkillLaneID? = nil,
+        initialBrandKitSlug: String? = nil,
+        initialReferenceReel: String? = nil
+    ) {
+        self.initialLane = initialLane
+        self.initialBrandKitSlug = initialBrandKitSlug
+        self.initialReferenceReel = initialReferenceReel
+    }
+}
+
+/// Reviews and edits a finalized take in a 2-column Cinema Stage + Frame.io-style Studio Workspace
+/// without ever modifying its raw source files.
 public final class TakeReviewWindowController {
     public static let shared = TakeReviewWindowController()
     private var windows: [NSWindow] = []
 
-    public func show(url: URL) {
+    public func show(url: URL, launchOptions: TakeReviewLaunchOptions? = nil) {
         let discovered = Self.discoverBundle(for: url)
-        show(bundle: discovered)
+        show(bundle: discovered, launchOptions: launchOptions)
     }
 
-    public func show(bundle: RecordedTakeBundle) {
+    public func show(bundle: RecordedTakeBundle, launchOptions: TakeReviewLaunchOptions? = nil) {
         DispatchQueue.main.async {
             let model = TakeReviewModel(bundle: bundle)
-            let window = NSWindow(contentRect: NSRect(x: 160, y: 100, width: 920, height: 820),
-                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                                  backing: .buffered, defer: false)
-            window.minSize = NSSize(width: 760, height: 640)
-            window.title = "Review Take — \(bundle.primaryVideoURL.lastPathComponent)"
+            if let opts = launchOptions {
+                model.hyperFrames.applyLaunchOptions(
+                    lane: opts.initialLane,
+                    brandKitSlug: opts.initialBrandKitSlug,
+                    referenceReel: opts.initialReferenceReel
+                )
+            }
+            let window = NSWindow(
+                contentRect: NSRect(x: 90, y: 70, width: 1320, height: 840),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.minSize = NSSize(width: 1120, height: 740)
+            window.title = "Review Studio — \(bundle.primaryVideoURL.lastPathComponent)"
+            window.toolbarStyle = .unified
+            window.collectionBehavior.insert(.fullScreenPrimary)
+            window.setFrameAutosaveName("CatchTakeReviewStudioWindow")
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: TakeReviewView(model: model))
+            window.contentView = NSHostingView(rootView: TakeReviewStudioWorkspaceView(model: model))
             self.windows.removeAll { !$0.isVisible }
             self.windows.append(window)
             window.makeKeyAndOrderFront(nil)
@@ -118,8 +148,10 @@ final class TakeReviewModel: ObservableObject {
     @Published private(set) var rawTrackURL: URL
     @Published private(set) var source: URL
     let player: AVPlayer
+    let comparePlayer: AVPlayer
     @Published var duration: Double = 0
     @Published var nominalFPS: Double = 30.0
+    @Published var videoAspectRatio: Double = 16.0 / 9.0
     @Published var playable = false
     @Published var start: Double = 0
     @Published var end: Double = 0
@@ -137,6 +169,25 @@ final class TakeReviewModel: ObservableObject {
     @Published var editedCopy: URL?
     @Published var shareEdited = false
     @Published var deliveryTarget: ReviewDeliveryTarget = .rawTake
+
+    // Video Studio UX v2 Cinema Stage Controls
+    @Published var abCompareEnabled: Bool = false {
+        didSet { syncComparePlayerSourceAndTime() }
+    }
+    @Published var compareSelection: ReviewTakeVersionSelection = .rawTake {
+        didSet { syncComparePlayerSourceAndTime() }
+    }
+    @Published var compareOffsetSeconds: Double = 0.0 {
+        didSet { syncComparePlayerTimeOnly() }
+    }
+    @Published var phonePreviewEnabled: Bool = false
+
+    // Inline Frame Comment Composer (`C`)
+    @Published var isCommentComposerOpen: Bool = false
+    @Published var composerCommentText: String = ""
+    @Published var composerFrameGrabImage: NSImage?
+    private var compareSourceURL: URL?
+
     private var timeObserver: Any?
     private var transcriptionRequestID = UUID()
 
@@ -257,19 +308,43 @@ final class TakeReviewModel: ObservableObject {
         "\(HyperFramesFrameMarker.formatTimecode(playhead)) · f\(currentFrameNumber)"
     }
 
+    func togglePlayPause() {
+        if player.timeControlStatus == .playing {
+            player.pause()
+            comparePlayer.pause()
+        } else {
+            if duration > 0 && playhead >= max(0, duration - 0.05) {
+                seek(to: 0, pause: false)
+            }
+            player.play()
+            if abCompareEnabled {
+                syncComparePlayerTimeOnly()
+                comparePlayer.play()
+            }
+        }
+    }
+
     func seek(to seconds: Double, pause: Bool = true) {
         let clamped = min(max(0, seconds.isFinite ? seconds : 0), max(duration, 0))
         if pause {
             player.pause()
+            comparePlayer.pause()
         }
         playhead = clamped
         let target = CMTime(seconds: clamped, preferredTimescale: 600)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        if abCompareEnabled {
+            syncComparePlayerTimeOnly()
+        }
     }
 
     func stepFrame(by delta: Int) {
         let fps = max(1.0, nominalFPS.isFinite ? nominalFPS : 30.0)
         seek(to: playhead + (Double(delta) / fps), pause: true)
+    }
+
+    func stepSeconds(by delta: Double) {
+        seek(to: playhead + delta, pause: true)
     }
 
     func updateStart(_ value: Double, scrubPlayer: Bool = true) {
@@ -304,9 +379,116 @@ final class TakeReviewModel: ObservableObject {
         updateEnd(playhead, scrubPlayer: false)
     }
 
+    // MARK: - Synchronized A/B Compare
+
+    func toggleABCompare() {
+        if !abCompareEnabled {
+            // Default to comparing against Raw Take when viewing an edited version, or latest edited version when viewing Raw
+            if hyperFrames.selectedVersion == .rawTake, let latest = hyperFrames.versions.last {
+                compareSelection = .editedVersion(latest.version)
+            } else {
+                compareSelection = .rawTake
+            }
+            abCompareEnabled = true
+        } else {
+            abCompareEnabled = false
+            comparePlayer.pause()
+        }
+    }
+
+    func activateEvidenceComparison(
+        beforeVersion: String,
+        beforeTime: Double,
+        afterVersion: String?,
+        afterTime: Double
+    ) {
+        if let afterVersion, hyperFrames.versions.contains(where: { $0.version == afterVersion }) {
+            hyperFrames.selectVersion(.editedVersion(afterVersion), rawFallback: rawTrackURL)
+        }
+        if beforeVersion == "raw" {
+            compareSelection = .rawTake
+        } else if hyperFrames.versions.contains(where: { $0.version == beforeVersion }) {
+            compareSelection = .editedVersion(beforeVersion)
+        } else {
+            compareSelection = .rawTake
+        }
+        compareOffsetSeconds = beforeTime - afterTime
+        abCompareEnabled = true
+        seek(to: afterTime, pause: true)
+    }
+
+    private func syncComparePlayerSourceAndTime() {
+        guard abCompareEnabled else {
+            comparePlayer.pause()
+            return
+        }
+        let targetURL = hyperFrames.playbackURL(for: compareSelection, rawFallback: rawTrackURL)
+        if compareSourceURL?.standardizedFileURL != targetURL.standardizedFileURL {
+            compareSourceURL = targetURL
+            comparePlayer.replaceCurrentItem(with: AVPlayerItem(url: targetURL))
+        }
+        comparePlayer.isMuted = true
+        syncComparePlayerTimeOnly()
+        if player.timeControlStatus == .playing {
+            comparePlayer.play()
+        }
+    }
+
+    private func syncComparePlayerTimeOnly() {
+        guard abCompareEnabled else { return }
+        let targetSec = max(0, playhead + compareOffsetSeconds)
+        let target = CMTime(seconds: targetSec, preferredTimescale: 600)
+        comparePlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    // MARK: - Inline Frame Comment Composer (`C`)
+
+    func openInlineCommentComposer() {
+        player.pause()
+        comparePlayer.pause()
+        isCommentComposerOpen = true
+        let currentURL = source
+        let t = playhead
+        Task.detached(priority: .userInitiated) {
+            let asset = AVURLAsset(url: currentURL)
+            let gen = AVAssetImageGenerator(asset: asset)
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: 320, height: 320)
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = .zero
+            let cm = CMTime(seconds: max(0, t), preferredTimescale: 600)
+            let cg = (try? gen.copyCGImage(at: cm, actualTime: nil))
+                ?? (try? gen.copyCGImage(at: .zero, actualTime: nil))
+            let img = cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            await MainActor.run { [weak self] in
+                self?.composerFrameGrabImage = img
+            }
+        }
+    }
+
+    func closeInlineCommentComposer() {
+        isCommentComposerOpen = false
+        composerCommentText = ""
+        composerFrameGrabImage = nil
+    }
+
+    func submitInlineComment() {
+        let trimmed = composerCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        _ = hyperFrames.addRevisionNote(
+            text: trimmed,
+            at: playhead,
+            fps: nominalFPS,
+            duration: max(duration, 0.1),
+            videoURL: source
+        )
+        closeInlineCommentComposer()
+    }
+
     private func replacePlaybackSource(with targetURL: URL, resetTrimmedCopy: Bool) {
         guard source.standardizedFileURL != targetURL.standardizedFileURL else { return }
         player.pause()
+        comparePlayer.pause()
         transcriptionRequestID = UUID()
         transcribing = false
         source = targetURL
@@ -316,6 +498,9 @@ final class TakeReviewModel: ObservableObject {
         }
         player.replaceCurrentItem(with: AVPlayerItem(url: targetURL))
         loadSourceMetadata(for: targetURL)
+        if abCompareEnabled {
+            syncComparePlayerSourceAndTime()
+        }
     }
 
     func transcribe() {
@@ -410,14 +595,22 @@ final class TakeReviewModel: ObservableObject {
         self.rawTrackURL = initialURL
         self.source = initialURL
         self.player = AVPlayer(url: initialURL)
+        self.comparePlayer = AVPlayer()
+        self.comparePlayer.isMuted = true
         self.hyperFrames.onSelectPlaybackURL = { [weak self] nextURL in
             self?.switchToPlaybackURL(nextURL)
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.05, preferredTimescale: 600), queue: .main) { [weak self] time in
             let seconds = time.seconds
             Task { @MainActor [weak self] in
-                if seconds.isFinite {
-                    self?.playhead = max(0, seconds)
+                guard let self, seconds.isFinite else { return }
+                self.playhead = max(0, seconds)
+                if self.abCompareEnabled && self.player.timeControlStatus == .playing {
+                    let expected = max(0, self.playhead + self.compareOffsetSeconds)
+                    let current = self.comparePlayer.currentTime().seconds
+                    if current.isFinite && abs(current - expected) > 0.18 {
+                        self.comparePlayer.seek(to: CMTime(seconds: expected, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
                 }
             }
         }
@@ -444,15 +637,27 @@ final class TakeReviewModel: ObservableObject {
                 let seconds = time.seconds
                 guard seconds.isFinite, seconds > 0 else { throw ReviewError.invalidDuration }
                 var detectedFPS: Double = 30.0
-                if let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
-                   let rate = try? await videoTrack.load(.nominalFrameRate),
-                   rate.isFinite, rate > 1 {
-                    detectedFPS = Double(rate)
+                var detectedRatio: Double = 16.0 / 9.0
+                if let videoTrack = try? await asset.loadTracks(withMediaType: .video).first {
+                    if let rate = try? await videoTrack.load(.nominalFrameRate),
+                       rate.isFinite, rate > 1 {
+                        detectedFPS = Double(rate)
+                    }
+                    if let nat = try? await videoTrack.load(.naturalSize),
+                       let tx = try? await videoTrack.load(.preferredTransform) {
+                        let rect = CGRect(origin: .zero, size: nat).applying(tx)
+                        let w = abs(rect.width)
+                        let h = abs(rect.height)
+                        if w > 0, h > 0 {
+                            detectedRatio = Double(w / h)
+                        }
+                    }
                 }
                 await MainActor.run {
                     guard self.source == url else { return }
                     self.duration = seconds
                     self.nominalFPS = detectedFPS
+                    self.videoAspectRatio = detectedRatio
                     self.end = seconds
                     self.playable = true
                     if savedCaptions == nil && SFSpeechRecognizer.authorizationStatus() == .authorized {
@@ -499,7 +704,7 @@ final class TakeReviewModel: ObservableObject {
                         if !captionSnapshot.isEmpty {
                             try TakeCaptions.save(TakeCaptions.trimmed(captionSnapshot, start: trimStart, end: trimEnd), for: destination)
                         }
-                        self.message = "Saved edited copy: \(destination.lastPathComponent). Open it in Review to check and export its captions."
+                        self.message = "Saved edited copy: \(destination.lastPathComponent)."
                     } catch { self.message = "Video saved, but captions could not be saved: \(error.localizedDescription)" }
                 case .failure(let error):
                     self.message = "Export failed: \(error.localizedDescription). The original is unchanged."
@@ -542,228 +747,224 @@ enum TakeTrimmer {
     }
 }
 
-private struct TakePlaybackView: NSViewRepresentable {
-    let player: AVPlayer
+// MARK: - 2-Column Native macOS Studio Workspace (`HSplitView` + Unified Toolbar + Keyboard Shortcuts)
 
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .inline
-        view.player = player
-        return view
-    }
-
-    func updateNSView(_ view: AVPlayerView, context: Context) {
-        if view.player !== player { view.player = player }
-    }
-}
-
-private struct TakeReviewView: View {
+private struct TakeReviewStudioWorkspaceView: View {
     @ObservedObject var model: TakeReviewModel
-    @ObservedObject private var drive = GoogleDrive.shared
+    @ObservedObject var controller: HyperFramesEditController
+    @State private var selectedTab: StudioInspectorTab = .create
+    @State private var highlightedNoteID: String?
+    @State private var keyMonitor: Any?
+
+    init(model: TakeReviewModel) {
+        self.model = model
+        self.controller = model.hyperFrames
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 10) {
-                    Text(model.playable ? "Saved on this Mac — \(model.activeDisplayLabel)" : "Checking local recording…")
-                        .font(.headline)
-                    Spacer()
-                    if model.hasBothVideoTracks && !model.isViewingEditedVersion {
-                        Picker("Track", selection: Binding(
-                            get: { model.selectedTrack },
-                            set: { model.switchTrack(to: $0) }
-                        )) {
-                            ForEach(model.availableTracks, id: \.self) { track in
-                                Text(track.rawValue).tag(track)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: model.availableTracks.count > 2 ? 320 : 240)
-                    }
+        HSplitView {
+            CinemaStageView(
+                model: model,
+                controller: controller,
+                onSelectNote: { note in
+                    highlightedNoteID = note.id
+                    selectedTab = .reviewQA
                 }
-                if model.bundle.hasMultipleAssets || model.bundle.cameraVideoURL != nil {
-                    HStack(spacing: 6) {
-                        ForEach(model.assetSummaryBadges, id: \.self) { badge in
-                            Text(badge)
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.secondary.opacity(0.16)))
-                        }
-                        Spacer()
-                        if let folder = model.bundle.takeDirectoryURL {
-                            Button("Show Take Folder in Finder") {
-                                NSWorkspace.shared.activateFileViewerSelecting(model.bundle.allAssetURLs)
-                                _ = folder
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                ZStack(alignment: .bottom) {
-                    TakePlaybackView(player: model.player).frame(minHeight: 240)
-                    if model.captionsEnabled && !model.activeCaption.isEmpty {
-                        Text(model.activeCaption).padding(8).background(.black.opacity(0.8)).foregroundStyle(.white).cornerRadius(6).padding(.bottom, 38).allowsHitTesting(false)
-                    }
-                }
+            )
+            .frame(minWidth: 520, idealWidth: 780, maxWidth: .infinity, maxHeight: .infinity)
 
-                // Linked Playhead & Frame Controls (directly synced to the video player above & Start/End sliders below)
-                HStack(spacing: 8) {
-                    Label(model.formattedPlayhead, systemImage: "film")
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
-
+            StudioInspectorView(
+                model: model,
+                controller: controller,
+                selectedTab: $selectedTab,
+                highlightedNoteID: highlightedNoteID,
+                onOpenSettings: { SettingsWindowController.shared.show(tab: .recording) }
+            )
+            .frame(minWidth: 420, idealWidth: 480, maxWidth: 620, maxHeight: .infinity)
+        }
+        .frame(minWidth: 1120, minHeight: 740)
+        .toolbar {
+            // 1. Version Pill Switcher (`Raw` | `v1` | `v2` with QA status dots)
+            ToolbarItem(placement: .navigation) {
+                HStack(spacing: 4) {
+                    toolbarVersionPill(selection: .rawTake, title: "Raw", qaVerdict: controller.lastRawTakeQAResult?.verdict)
+                    ForEach(controller.versions) { item in
+                        toolbarVersionPill(
+                            selection: .editedVersion(item.version),
+                            title: item.version,
+                            qaVerdict: item.qaVerdict
+                        )
+                    }
                     Button {
-                        model.stepFrame(by: -1)
+                        controller.reloadVersions()
+                        controller.refreshStudioWorkspaceState()
                     } label: {
-                        Image(systemName: "backward.frame.fill")
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.caption)
                     }
-                    .controlSize(.small)
-                    .help("Step back 1 frame")
-                    .disabled(model.duration <= 0)
-
-                    Button {
-                        model.stepFrame(by: 1)
-                    } label: {
-                        Image(systemName: "forward.frame.fill")
-                    }
-                    .controlSize(.small)
-                    .help("Step forward 1 frame")
-                    .disabled(model.duration <= 0)
-
-                    Divider().frame(height: 14)
-
-                    Button("Set Start (\(model.start, specifier: "%.1f")s)") {
-                        model.setStartToPlayhead()
-                    }
-                    .controlSize(.small)
-                    .help("Set Start point to the video's current playhead")
-                    .disabled(model.duration <= 0)
-
-                    Button("Set End (\(model.end, specifier: "%.1f")s)") {
-                        model.setEndToPlayhead()
-                    }
-                    .controlSize(.small)
-                    .help("Set End point to the video's current playhead")
-                    .disabled(model.duration <= 0)
-
-                    Spacer()
-
-                    Text("Selected \(max(0, model.end - model.start), specifier: "%.1f")s")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    .buttonStyle(.borderless)
+                    .help("Refresh rendered versions & project checkpoints")
                 }
-
-                // In-App HyperFrames AI Video Editing Panel (Runtime Banner, Version Switcher, Frame Actions, Presets, Agent Edit)
-                HyperFramesReviewPanelView(
-                    controller: model.hyperFrames,
-                    rawFallbackURL: model.rawTrackURL,
-                    currentPlayhead: model.playhead,
-                    fps: model.nominalFPS,
-                    trimStart: model.start,
-                    trimEnd: model.end,
-                    onSeekToTime: { seconds in
-                        model.seek(to: seconds, pause: true)
-                    },
-                    onOpenSettings: { SettingsWindowController.shared.show(tab: .recording) }
-                )
-
-                HStack {
-                    Toggle("CC", isOn: $model.captionsEnabled).toggleStyle(.button)
-                    Text(model.captionStatus).font(.caption).textSelection(.enabled)
-                    Spacer()
-                    Button("Export Captions") { model.exportCaptions() }.disabled(model.captions.isEmpty || model.transcribing)
-                    Button(model.captions.isEmpty ? "Generate Captions" : "Regenerate Captions") { model.transcribe() }
-                        .disabled(model.transcribing || model.duration <= 0)
-                }
-                if !model.captions.isEmpty {
-                    DisclosureGroup("Correct captions") {
-                        ScrollView {
-                            VStack {
-                                ForEach($model.captions) { $cue in
-                                    HStack {
-                                        Text("\(cue.start, specifier: "%.1f")s").font(.caption.monospacedDigit()).frame(width: 55)
-                                        TextField("Caption", text: $cue.text).onChange(of: cue.text) { _, _ in model.saveCaptions() }
-                                        Button("Play") { model.player.seek(to: CMTime(seconds: cue.start, preferredTimescale: 600)); model.player.play() }
-                                    }
-                                }
-                            }
-                        }.frame(maxHeight: 130)
-                    }
-                }
-                HStack(spacing: 8) {
-                    Text("Start \(model.start, specifier: "%.1f")s")
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 72, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { model.start },
-                            set: { model.updateStart($0, scrubPlayer: true) }
-                        ),
-                        in: 0...max(model.duration, 0.001)
-                    )
-                    Button("Set Here") { model.setStartToPlayhead() }
-                        .controlSize(.mini)
-                        .disabled(model.duration <= 0)
-                    Button("Show") { model.seek(to: model.start, pause: true) }
-                        .controlSize(.mini)
-                        .disabled(model.duration <= 0)
-                }
-                HStack(spacing: 8) {
-                    Text("End \(model.end, specifier: "%.1f")s")
-                        .font(.caption.monospacedDigit())
-                        .frame(width: 72, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { model.end },
-                            set: { model.updateEnd($0, scrubPlayer: true) }
-                        ),
-                        in: 0...max(model.duration, 0.001)
-                    )
-                    Button("Set Here") { model.setEndToPlayhead() }
-                        .controlSize(.mini)
-                        .disabled(model.duration <= 0)
-                    Button("Show") { model.seek(to: model.end, pause: true) }
-                        .controlSize(.mini)
-                        .disabled(model.duration <= 0)
-                }
-                Text("Exports always create a new copy; the raw take is never overwritten.").font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Button("Preview from Start") { model.player.seek(to: CMTime(seconds: model.start, preferredTimescale: 600)); model.player.play() }
-                    Button("Export Trimmed Copy (\(model.activeDisplayLabel))") { model.exportCopy() }.disabled(model.busy || model.duration <= 0)
-                    Button("Reveal \(model.activeDisplayLabel) in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.source]) }
-                    if let copy = model.editedCopy { Button("Review Trimmed Copy") { TakeReviewWindowController.shared.show(url: copy) } }
-                    if model.busy { ProgressView().controlSize(.small) }
-                }
-                Divider()
-                Text("Share & Delivery").font(.headline)
-                if model.availableDeliveryTargets.count > 1 {
-                    Picker("Deliver", selection: $model.deliveryTarget) {
-                        ForEach(model.availableDeliveryTargets) { target in
-                            Text(model.deliveryLabel(for: target)).tag(target)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(model.uploadBusy)
-                } else {
-                    Text("Deliver: Raw Take").font(.caption)
-                }
-                Text("Account: \(drive.account ?? "Not connected")  •  File: \(model.resolvedDeliveryURL.lastPathComponent)").font(.caption).textSelection(.enabled)
-                HStack {
-                    Picker("Access", selection: $model.anyone) {
-                        Text("Restricted").tag(false)
-                        Text("Anyone with the link").tag(true)
-                    }.frame(width: 270).disabled(model.uploadBusy)
-                    Button("Upload and Copy Link") { model.upload() }.disabled(model.uploadBusy || drive.transferring || drive.account == nil || model.duration <= 0)
-                    if model.uploadBusy { ProgressView(value: model.uploadProgress).frame(width: 100) }
-                    if let link = model.driveLink { Button("Open in Drive") { NSWorkspace.shared.open(link) } }
-                }
-                if drive.account == nil { Button("Connect Google Drive in Settings") { SettingsWindowController.shared.show(tab: .recording) } }
-                if let message = model.message { Text(message).font(.caption).textSelection(.enabled) }
-                Text("In Drive, open the video → File information → Manage caption tracks → Add new caption tracks. Select the SRT for the video you uploaded.").font(.caption).foregroundStyle(.secondary)
             }
-            .padding()
+
+            // 2. Synchronized A/B Compare & 390pt Phone Width Preview
+            ToolbarItemGroup(placement: .principal) {
+                Button {
+                    model.toggleABCompare()
+                } label: {
+                    Label("A/B Compare", systemImage: "rectangle.split.2x1")
+                }
+                .buttonStyle(.bordered)
+                .tint(model.abCompareEnabled ? .accentColor : nil)
+                .help("Side-by-side synchronized A/B version compare with offset")
+
+                Toggle(isOn: $model.phonePreviewEnabled) {
+                    Label("390pt Phone", systemImage: "iphone")
+                }
+                .toggleStyle(.button)
+                .help("Preview at 390pt phone width to verify caption & card legibility")
+                .disabled(model.abCompareEnabled)
+            }
+
+            // 3. Open Timeline Studio (`⌘E`) & Export / Share
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    controller.openHyperFramesStudio(
+                        brandKitSlug: controller.selectedBrandKitSlug.isEmpty ? nil : controller.selectedBrandKitSlug
+                    )
+                } label: {
+                    Label("Open Timeline Studio", systemImage: "sparkles.tv")
+                }
+                .keyboardShortcut("e", modifiers: .command)
+                .help("Open full multi-track HyperFrames Timeline Studio (⌘E)")
+                .disabled(controller.jobState.isRunning)
+
+                Button {
+                    selectedTab = .deliver
+                } label: {
+                    Label("Export / Share", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .onAppear { installKeyboardMonitor() }
+        .onDisappear { removeKeyboardMonitor() }
+    }
+
+    private func toolbarVersionPill(
+        selection: ReviewTakeVersionSelection,
+        title: String,
+        qaVerdict: String?
+    ) -> some View {
+        let isSelected = controller.selectedVersion == selection
+        return Button {
+            controller.selectVersion(selection, rawFallback: model.rawTrackURL)
+        } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.caption.weight(isSelected ? .bold : .medium))
+                if let qaVerdict {
+                    Circle()
+                        .fill(qaDotColor(qaVerdict))
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(isSelected ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.14))
+                    .overlay(Capsule().strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1))
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func qaDotColor(_ verdict: String) -> Color {
+        switch verdict.uppercased() {
+        case "PASS": return .green
+        case "PASS_WITH_WARNINGS": return .orange
+        default: return .red
+        }
+    }
+
+    // MARK: - Studio Keyboard Shortcuts (Respecting Text Input Focus)
+
+    private func installKeyboardMonitor() {
+        removeKeyboardMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            // Do not intercept typing when a text field / text view has focus
+            if let responder = NSApp.keyWindow?.firstResponder,
+               responder is NSTextView || responder is NSTextField {
+                if event.keyCode == 53 && model.isCommentComposerOpen { // Esc closes composer
+                    model.closeInlineCommentComposer()
+                    return nil
+                }
+                return event
+            }
+
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            // ⌘E -> Open Timeline Studio
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "e" {
+                controller.openHyperFramesStudio(
+                    brandKitSlug: controller.selectedBrandKitSlug.isEmpty ? nil : controller.selectedBrandKitSlug
+                )
+                return nil
+            }
+
+            // Ignore other Cmd/Opt/Ctrl combinations
+            if !mods.isDisjoint(with: [.command, .option, .control]) {
+                return event
+            }
+
+            switch event.keyCode {
+            case 49: // Space
+                model.togglePlayPause()
+                return nil
+            case 123: // Left Arrow
+                if mods.contains(.shift) {
+                    model.stepSeconds(by: -1.0)
+                } else {
+                    model.stepFrame(by: -1)
+                }
+                return nil
+            case 124: // Right Arrow
+                if mods.contains(.shift) {
+                    model.stepSeconds(by: 1.0)
+                } else {
+                    model.stepFrame(by: 1)
+                }
+                return nil
+            case 53: // Esc
+                if model.isCommentComposerOpen {
+                    model.closeInlineCommentComposer()
+                    return nil
+                }
+            default:
+                break
+            }
+
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c":
+                model.openInlineCommentComposer()
+                return nil
+            case "i":
+                model.setStartToPlayhead()
+                return nil
+            case "o":
+                model.setEndToPlayhead()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
         }
     }
 }

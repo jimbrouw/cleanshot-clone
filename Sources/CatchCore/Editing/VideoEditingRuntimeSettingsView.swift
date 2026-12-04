@@ -69,6 +69,8 @@ struct VideoEditingRuntimeSettingsView: View {
                     overrideRow("Whisper CLI", tool: .whisper)
                     overrideRow("Toolkit Root", tool: .toolkit)
                     overrideRow("Video QA Dir", tool: .videoQA)
+                    overrideRow("Claude CLI", tool: .claude)
+                    overrideRow("Codex CLI", tool: .codex)
                 }
                 .padding(.top, 4)
             }
