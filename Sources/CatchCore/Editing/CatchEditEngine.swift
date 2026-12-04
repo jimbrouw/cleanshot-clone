@@ -219,13 +219,28 @@ public final class CatchEditEngine: @unchecked Sendable {
         projectDir: URL,
         engine: String = "auto",
         language: String = "en",
-        force: Bool = false
+        force: Bool = false,
+        externalTranscriptPath: String? = nil
     ) throws -> (transcript: CatchTranscriptDocument, outputWords: [TranscriptWord], engineUsed: String) {
         let state = try loadState(in: projectDir)
         let sourceTranscriptPath = Self.sourceTranscriptURL(in: projectDir)
 
         let transcript: CatchTranscriptDocument
-        if !force, let existing = try? loadTranscript(at: sourceTranscriptPath) {
+        if let rawExternal = externalTranscriptPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawExternal.isEmpty {
+            let extURL = try ExternalMediaImporter.validateSafeFileURL(rawExternal)
+            guard FileManager.default.fileExists(atPath: extURL.path) else {
+                throw CatchEditError.invalidArguments("External transcript file not found: \(extURL.lastPathComponent)")
+            }
+            let audioSource = state.streams.mic ?? state.streams.screen ?? state.streams.camera ?? state.streams.primary
+            transcript = try ExternalMediaImporter.parseTranscriptFile(
+                at: extURL,
+                durationSeconds: max(1.0, state.sourceDuration),
+                sourceAudioPath: audioSource,
+                language: language
+            )
+            try writeJSON(transcript, to: sourceTranscriptPath)
+        } else if !force, let existing = try? loadTranscript(at: sourceTranscriptPath) {
             transcript = existing
         } else {
             let audioSource = state.streams.mic ?? state.streams.screen ?? state.streams.camera ?? state.streams.primary

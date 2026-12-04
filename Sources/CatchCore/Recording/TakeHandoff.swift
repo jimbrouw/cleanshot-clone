@@ -388,9 +388,10 @@ public enum TakeHandoffStore {
         bundle: RecordedTakeBundle? = nil,
         script: String,
         editNotes: String,
-        captureMetadata: TakeCaptureMetadata? = nil
+        captureMetadata: TakeCaptureMetadata? = nil,
+        requireMP4: Bool = true
     ) throws -> TakeHandoff {
-        let primaryStamp = try TakeMediaStamp.from(url: primaryURL, requireMP4: true)
+        let primaryStamp = try TakeMediaStamp.from(url: primaryURL, requireMP4: requireMP4)
         let effectiveMetadata = captureMetadata ?? bundle?.captureMetadata
         let offsets = effectiveMetadata?.timing.stream_offsets_seconds ?? [:]
 
@@ -491,7 +492,8 @@ public enum TakeHandoffStore {
             throw TakeHandoffError.invalidHandoff("Select the original finished Catch take with its matching handoff.")
         }
         if verifyMediaStamp {
-            let currentStamp = try TakeMediaStamp.from(url: primaryURL, requireMP4: true)
+            let requireMP4 = handoff.capture_mode != "external_import"
+            let currentStamp = try TakeMediaStamp.from(url: primaryURL, requireMP4: requireMP4)
             guard handoff.media == currentStamp else {
                 throw TakeHandoffError.invalidHandoff("Select the original finished Catch take with its matching handoff.")
             }
@@ -537,7 +539,8 @@ public enum TakeHandoffStore {
             handoff = existing
         } else {
             let bundle = TakeReviewWindowController.discoverBundle(for: primaryURL)
-            handoff = try buildHandoff(for: primaryURL, bundle: bundle, script: "", editNotes: "")
+            let isMP4 = primaryURL.pathExtension.lowercased() == "mp4"
+            handoff = try buildHandoff(for: primaryURL, bundle: bundle, script: "", editNotes: "", requireMP4: isMP4)
         }
         var link = handoff.edit_project ?? TakeEditProjectLink(project_dir: projectDirName, current_version: nil, versions: [])
         link.project_dir = projectDirName

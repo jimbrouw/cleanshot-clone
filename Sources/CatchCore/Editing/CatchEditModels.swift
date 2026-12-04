@@ -21,6 +21,7 @@ public struct CatchFramingConfig: Codable, Equatable, Sendable {
     public var shadow: Bool
     public var aspectRatio: String // "16:9" | "9:16" | "1:1" | "4:5"
     public var defaultLayout: String // "screen_with_pip" | "screen_only" | "camera_only" | "split_horizontal" | "split_vertical"
+    public var cropMode: String? // "zoom_to_speaker" | "blur_pad" | "center_fill"
 
     public init(
         background: CatchBackgroundStyle = CatchBackgroundStyle(),
@@ -28,7 +29,8 @@ public struct CatchFramingConfig: Codable, Equatable, Sendable {
         cornerRadius: Double = 20,
         shadow: Bool = true,
         aspectRatio: String = "16:9",
-        defaultLayout: String = "screen_with_pip"
+        defaultLayout: String = "screen_with_pip",
+        cropMode: String? = nil
     ) {
         self.background = background
         self.padding = padding
@@ -36,11 +38,15 @@ public struct CatchFramingConfig: Codable, Equatable, Sendable {
         self.shadow = shadow
         self.aspectRatio = aspectRatio
         self.defaultLayout = defaultLayout
+        self.cropMode = cropMode
     }
 
     public static let validAspectRatios: Set<String> = ["16:9", "9:16", "1:1", "4:5"]
     public static let validLayouts: Set<String> = [
         "screen_with_pip", "screen_only", "camera_only", "split_horizontal", "split_vertical"
+    ]
+    public static let validCropModes: Set<String> = [
+        "zoom_to_speaker", "blur_pad", "center_fill"
     ]
 }
 
@@ -459,6 +465,7 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
     public var captions: CatchCaptionConfig
     public var motionGraphics: [CatchMotionGraphicScene]
     public var versions: [TakeEditedVersionRecord]
+    public var brandKitID: String?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -481,6 +488,7 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
         captions: CatchCaptionConfig = CatchCaptionConfig(),
         motionGraphics: [CatchMotionGraphicScene] = [],
         versions: [TakeEditedVersionRecord] = [],
+        brandKitID: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -502,6 +510,7 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
         self.captions = captions
         self.motionGraphics = motionGraphics
         self.versions = versions
+        self.brandKitID = brandKitID
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

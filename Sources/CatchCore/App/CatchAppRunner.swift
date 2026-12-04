@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Carbon
 import Combine
+import UniformTypeIdentifiers
 
 public final class CatchAppRunner: NSObject, NSApplicationDelegate {
     public static let shared = CatchAppRunner()
@@ -204,6 +205,8 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         // 2. File menu
         let fileMenuItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
         let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
+        fileMenu.addItem(.separator())
         fileMenu.addItem(makeItem("Open in Annotate...", action: #selector(cmdOpenAnnotate), key: "o"))
         fileMenu.addItem(makeItem("Open from Clipboard", action: #selector(cmdOpenFromClipboard), key: ""))
         fileMenu.addItem(makeItem("Pin Screenshot...", action: #selector(cmdPinFile), key: ""))
@@ -314,6 +317,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         menu.addItem(makeItem("Catch Studio — Screen + Loom Bubble...", action: #selector(cmdOpenLoomStudio), key: ""))
         menu.addItem(makeItem("Catch Studio — Dual 4K ISO (Clean Screen + 4K Cam + WAV)...", action: #selector(cmdOpenDualISOStudio), key: ""))
         menu.addItem(makeItem("Catch Studio — Podcast Camera (Full 4K Cam + Teleprompter + WAV)...", action: #selector(cmdOpenPodcastCameraStudio), key: ""))
+        menu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
         menu.addItem(makeItem("Toggle Teleprompter", action: #selector(cmdToggleTeleprompter), key: ""))
         let endSession = makeItem("End Agent Capture Session", action: #selector(cmdEndAgentCaptureSession), key: "")
         menu.addItem(endSession)
@@ -396,6 +400,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         }
     }
     @objc private func cmdOpenAnnotate() { openFileForAnnotate() }
+    @objc private func cmdImportVideoEpisode() { importVideoEpisodeFromPanel() }
     @objc private func cmdOpenFromClipboard() { AnnotateWindowController.openFromClipboard() }
     @objc private func cmdPinFile() { openFileForPin() }
     @objc private func cmdUnlockPinned() { PinnedScreenshotController.shared.unlockAll() }
@@ -422,6 +427,32 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         panel.allowedContentTypes = [.image]
         if panel.runModal() == .OK, let url = panel.url {
             PinnedScreenshotController.shared.pinFromFile(url: url)
+        }
+    }
+
+    public func importVideoEpisodeFromPanel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Video / Episode"
+        panel.message = "Select a local video or audio episode (referenced in place, never copied)."
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.mpeg4Movie, .quickTimeMovie, .movie, .wav, .mpeg4Audio]
+        for ext in ["m4v", "mkv"] {
+            if let t = UTType(filenameExtension: ext) {
+                types.append(t)
+            }
+        }
+        panel.allowedContentTypes = types
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let result = try ExternalMediaImporter.importFile(at: url)
+            TakeReviewWindowController.shared.show(url: result.sourceURL)
+        } catch {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could Not Import Media"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
         }
     }
 
