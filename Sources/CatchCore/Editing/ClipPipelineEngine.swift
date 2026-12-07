@@ -1257,37 +1257,42 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         }
 
         let hasVoice = separateAudio || hasAudioOnVideo
+        let videoFilter = "[0:v]fps=\(fpsInt),setpts=PTS-STARTPTS[outv]"
         if hasVoice {
             if let musicIdx = musicInputIndex {
                 let gainStr = String(format: "%.1fdB", musicGainDB)
                 let filter = """
-                \(voiceStreamLabel)aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=\(String(format: "%.3f", fadeDur)),afade=t=out:st=\(String(format: "%.3f", fadeOutStart)):d=\(String(format: "%.3f", fadeDur)),asplit=2[voice_mix][voice_sc];\
-                [\(musicIdx):a]aformat=sample_rates=48000:channel_layouts=stereo,volume=\(gainStr)[music_lvl];\
+                \(videoFilter);\
+                \(voiceStreamLabel)asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=\(String(format: "%.3f", fadeDur)),afade=t=out:st=\(String(format: "%.3f", fadeOutStart)):d=\(String(format: "%.3f", fadeDur)),asplit=2[voice_mix][voice_sc];\
+                [\(musicIdx):a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume=\(gainStr)[music_lvl];\
                 [music_lvl][voice_sc]sidechaincompress=threshold=0.04:ratio=6:attack=20:release=250[music_ducked];\
                 [voice_mix][music_ducked]amix=inputs=2:duration=first:dropout_transition=0.2,alimiter=limit=0.95[outa]
                 """
                 args.append(contentsOf: [
                     "-filter_complex", filter,
-                    "-map", "0:v:0", "-map", "[outa]"
+                    "-map", "[outv]", "-map", "[outa]"
                 ])
             } else {
-                let filter = "\(voiceStreamLabel)aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=\(String(format: "%.3f", fadeDur)),afade=t=out:st=\(String(format: "%.3f", fadeOutStart)):d=\(String(format: "%.3f", fadeDur))[outa]"
+                let filter = "\(videoFilter);\(voiceStreamLabel)asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo,afade=t=in:st=0:d=\(String(format: "%.3f", fadeDur)),afade=t=out:st=\(String(format: "%.3f", fadeOutStart)):d=\(String(format: "%.3f", fadeDur))[outa]"
                 args.append(contentsOf: [
                     "-filter_complex", filter,
-                    "-map", "0:v:0", "-map", "[outa]"
+                    "-map", "[outv]", "-map", "[outa]"
                 ])
             }
             args.append(contentsOf: [
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-bf", "0",
                 "-g", String(fpsInt), "-keyint_min", String(fpsInt), "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k",
+                "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
                 "-movflags", "+faststart",
                 destinationURL.path
             ])
         } else {
             args.append(contentsOf: [
-                "-map", "0:v:0", "-an",
+                "-filter_complex", videoFilter,
+                "-map", "[outv]", "-an",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                "-bf", "0",
                 "-g", String(fpsInt), "-keyint_min", String(fpsInt), "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
                 destinationURL.path
@@ -1342,14 +1347,14 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             let vIdx = inputIdx
             inputIdx += 1
 
-            filterParts.append("[\(vIdx):v]scale=\(width):\(height):force_original_aspect_ratio=decrease,pad=\(width):\(height):(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=\(fpsInt),format=yuv420p[v\(segIdx)]")
+            filterParts.append("[\(vIdx):v]scale=\(width):\(height):force_original_aspect_ratio=decrease,pad=\(width):\(height):(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=\(fpsInt),setpts=PTS-STARTPTS,format=yuv420p[v\(segIdx)]")
             if hasAudio {
-                filterParts.append("[\(vIdx):a]aformat=sample_rates=48000:channel_layouts=stereo[a\(segIdx)]")
+                filterParts.append("[\(vIdx):a]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_rates=48000:channel_layouts=stereo[a\(segIdx)]")
             } else {
                 args.append(contentsOf: ["-f", "lavfi", "-t", String(format: "%.3f", dur), "-i", "anullsrc=r=48000:cl=stereo"])
                 let sIdx = inputIdx
                 inputIdx += 1
-                filterParts.append("[\(sIdx):a]aformat=sample_rates=48000:channel_layouts=stereo[a\(segIdx)]")
+                filterParts.append("[\(sIdx):a]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a\(segIdx)]")
             }
             concatInputs.append("[v\(segIdx)][a\(segIdx)]")
         }
@@ -1364,8 +1369,9 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             "-filter_complex", filterParts.joined(separator: ";"),
             "-map", "[outv]", "-map", "[outa]",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-bf", "0",
             "-g", String(fpsInt), "-keyint_min", String(fpsInt), "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+            "-c:a", "aac", "-ar", "48000", "-b:a", "192k", "-movflags", "+faststart",
             tempOut.path
         ])
 

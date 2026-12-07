@@ -410,4 +410,33 @@ final class VideoStudioUXv2Tests: XCTestCase {
         XCTAssertEqual(inBoundary.start, 10.0, accuracy: 0.01)
         XCTAssertEqual(PodcastClipsSheetModel.midpointTimestamp(for: sampleClip), 27.0, accuracy: 0.01)
     }
+
+    func testTrimConcatFFmpegStagingEnforcesZeroBFramesCFRAnd48kHzAudio() {
+        let args = CatchEditEngine.buildTrimConcatFFmpegArguments(
+            sourcePath: "/tmp/source.mp4",
+            outputPath: "/tmp/staged.mp4",
+            windows: [(0.0, 4.5), (5.5, 10.0)],
+            includeVideo: true,
+            includeAudio: true,
+            fps: 30
+        )
+
+        guard let filterIdx = args.firstIndex(of: "-filter_complex"), filterIdx + 1 < args.count else {
+            return XCTFail("Missing -filter_complex in staged FFmpeg arguments")
+        }
+        let filterGraph = args[filterIdx + 1]
+        XCTAssertTrue(filterGraph.contains("[outv_raw]fps=30,setpts=PTS-STARTPTS[outv]"), "Video must lock to CFR 30fps and reset PTS")
+        XCTAssertTrue(filterGraph.contains("loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000:async=1:first_pts=0[outanorm]"), "Audio loudnorm must resample back to 48 kHz anchored at PTS 0")
+
+        // Verify zero B-frames and explicit 48 kHz AAC output
+        guard let bfIdx = args.firstIndex(of: "-bf"), bfIdx + 1 < args.count else {
+            return XCTFail("Missing -bf 0 flag to eliminate B-frame negative DTS lag")
+        }
+        XCTAssertEqual(args[bfIdx + 1], "0")
+
+        guard let arIdx = args.firstIndex(of: "-ar"), arIdx + 1 < args.count else {
+            return XCTFail("Missing -ar 48000 flag to prevent 96 kHz loudnorm upsampling")
+        }
+        XCTAssertEqual(args[arIdx + 1], "48000")
+    }
 }

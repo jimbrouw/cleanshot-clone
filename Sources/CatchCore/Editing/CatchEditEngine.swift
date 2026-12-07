@@ -1851,11 +1851,13 @@ public final class CatchEditEngine: @unchecked Sendable {
 
         let screenDestName = "screen.mp4"
         let cameraDestName = "camera.mp4"
+        let extractedAudioName = "audio.m4a"
         let micDestName = micExists ? (hasCuts ? "audio.m4a" : "audio.\(micURL!.pathExtension.isEmpty ? "wav" : micURL!.pathExtension)") : nil
 
         let screenDest = mediaDir.appendingPathComponent(screenDestName)
         let cameraDest = mediaDir.appendingPathComponent(cameraDestName)
         let micDest = micDestName.map { mediaDir.appendingPathComponent($0) }
+        let extractedAudioDest = mediaDir.appendingPathComponent(extractedAudioName)
 
         // Signature check so repeated declarative edits don't re-copy or re-encode unchanged media.
         let sigFile = mediaDir.appendingPathComponent(".media-signature.json")
@@ -1910,6 +1912,17 @@ public final class CatchEditEngine: @unchecked Sendable {
                     fps: fpsInt,
                     ffmpegPath: ffmpeg.isAvailable ? ffmpeg.path : nil
                 )
+            } else if ffmpeg.isAvailable, let ffmpegPath = ffmpeg.path {
+                // Stage a lightweight 48 kHz audio-only stream alongside staged video so
+                // Chromium (<video muted> + <audio>) never contends on two demuxers for a large 4K MP4.
+                let audioCarrier: URL? = screenHasAudio ? screenDest : (cameraHasAudio ? cameraDest : nil)
+                if let carrier = audioCarrier, mediaHasTrack(at: carrier, mediaType: .audio) {
+                    _ = extractLightweightAudioTrack(
+                        ffmpeg: ffmpegPath,
+                        source: carrier,
+                        destination: extractedAudioDest
+                    )
+                }
             }
             try? signature.write(to: sigFile, atomically: true, encoding: .utf8)
         }
@@ -1919,6 +1932,8 @@ public final class CatchEditEngine: @unchecked Sendable {
         let audioRel: String?
         if let micName = micDestName, micExists {
             audioRel = "media/\(micName)"
+        } else if (screenHasAudio || cameraHasAudio), FileManager.default.fileExists(atPath: extractedAudioDest.path) {
+            audioRel = "media/\(extractedAudioName)"
         } else if screenHasAudio {
             audioRel = "media/\(screenDestName)"
         } else if cameraHasAudio {
@@ -1958,15 +1973,19 @@ public final class CatchEditEngine: @unchecked Sendable {
         try? FileManager.default.copyItem(at: source, to: destination)
     }
 
-    private func runFFmpegTrimConcat(
-        ffmpeg: String,
-        source: URL,
-        destination: URL,
-        windows: [KeptEDLWindow],
+    /// Builds the FFmpeg arguments for EDL trim+concat staging.
+    /// Enforces CFR (`fps=<fps>`), zero B-frames (`-bf 0`) to prevent negative-DTS decode lag,
+    /// and 48 kHz sample-anchored audio (`aresample=48000:async=1:first_pts=0` + `-ar 48000`)
+    /// so `loudnorm` never upsamples audio to 96/192 kHz or drifts from video.
+    static func buildTrimConcatFFmpegArguments(
+        sourcePath: String,
+        outputPath: String,
+        windows: [(rawStart: Double, rawEnd: Double)],
         includeVideo: Bool,
         includeAudio: Bool,
         fps: Int
-    ) -> Bool {
+    ) -> [String] {
+        let safeFPS = max(1, fps)
         var filterParts: [String] = []
         var concatInputs: [String] = []
 
@@ -1984,32 +2003,56 @@ public final class CatchEditEngine: @unchecked Sendable {
         }
         let vFlag = includeVideo ? 1 : 0
         let aFlag = includeAudio ? 1 : 0
-        let outLabels = (includeVideo ? "[outv]" : "") + (includeAudio ? "[outa]" : "")
+        let outLabels = (includeVideo ? "[outv_raw]" : "") + (includeAudio ? "[outa]" : "")
         filterParts.append("\(concatInputs.joined())concat=n=\(windows.count):v=\(vFlag):a=\(aFlag)\(outLabels)")
+        if includeVideo {
+            filterParts.append("[outv_raw]fps=\(safeFPS),setpts=PTS-STARTPTS[outv]")
+        }
         if includeAudio {
-            filterParts.append("[outa]loudnorm=I=-14:TP=-1.5:LRA=11[outanorm]")
+            filterParts.append("[outa]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000:async=1:first_pts=0[outanorm]")
         }
 
-        let tempDest = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).tmp.\(destination.pathExtension)")
-        try? FileManager.default.removeItem(at: tempDest)
-
-        var args = ["-y", "-i", source.path, "-filter_complex", filterParts.joined(separator: ";")]
+        var args = ["-y", "-i", sourcePath, "-filter_complex", filterParts.joined(separator: ";")]
         if includeVideo {
             args.append(contentsOf: [
                 "-map", "[outv]",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                "-g", String(fps), "-keyint_min", String(fps),
+                "-bf", "0",
+                "-g", String(safeFPS), "-keyint_min", String(safeFPS),
                 "-pix_fmt", "yuv420p"
             ])
         } else {
             args.append("-vn")
         }
         if includeAudio {
-            args.append(contentsOf: ["-map", "[outanorm]", "-c:a", "aac", "-b:a", "192k"])
+            args.append(contentsOf: ["-map", "[outanorm]", "-c:a", "aac", "-ar", "48000", "-b:a", "192k"])
         } else {
             args.append("-an")
         }
-        args.append(contentsOf: ["-movflags", "+faststart", tempDest.path])
+        args.append(contentsOf: ["-movflags", "+faststart", outputPath])
+        return args
+    }
+
+    private func runFFmpegTrimConcat(
+        ffmpeg: String,
+        source: URL,
+        destination: URL,
+        windows: [KeptEDLWindow],
+        includeVideo: Bool,
+        includeAudio: Bool,
+        fps: Int
+    ) -> Bool {
+        let tempDest = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).tmp.\(destination.pathExtension)")
+        try? FileManager.default.removeItem(at: tempDest)
+
+        let args = Self.buildTrimConcatFFmpegArguments(
+            sourcePath: source.path,
+            outputPath: tempDest.path,
+            windows: windows.map { ($0.rawStart, $0.rawEnd) },
+            includeVideo: includeVideo,
+            includeAudio: includeAudio,
+            fps: fps
+        )
 
         guard let proc = executor.execute(
             executable: ffmpeg,
@@ -2017,6 +2060,41 @@ public final class CatchEditEngine: @unchecked Sendable {
             workingDirectory: nil,
             environment: runtime.subprocessEnvironment(),
             timeoutSeconds: 180
+        ), proc.exitCode == 0, FileManager.default.fileExists(atPath: tempDest.path) else {
+            try? FileManager.default.removeItem(at: tempDest)
+            return false
+        }
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.moveItem(at: tempDest, to: destination)
+            return true
+        } catch {
+            try? FileManager.default.removeItem(at: tempDest)
+            return false
+        }
+    }
+
+    private func extractLightweightAudioTrack(
+        ffmpeg: String,
+        source: URL,
+        destination: URL
+    ) -> Bool {
+        let tempDest = destination.deletingLastPathComponent().appendingPathComponent(".\(destination.lastPathComponent).tmp.m4a")
+        try? FileManager.default.removeItem(at: tempDest)
+        let args = [
+            "-y", "-hide_banner", "-loglevel", "error",
+            "-i", source.path,
+            "-vn",
+            "-c:a", "aac", "-ar", "48000", "-b:a", "192k",
+            "-movflags", "+faststart",
+            tempDest.path
+        ]
+        guard let proc = executor.execute(
+            executable: ffmpeg,
+            arguments: args,
+            workingDirectory: nil,
+            environment: runtime.subprocessEnvironment(),
+            timeoutSeconds: 60
         ), proc.exitCode == 0, FileManager.default.fileExists(atPath: tempDest.path) else {
             try? FileManager.default.removeItem(at: tempDest)
             return false
@@ -2051,7 +2129,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             return "\(url.path):\(size):\(Int64(mtime * 1000))"
         }
         let cutsSig = edl.cuts.map { String(format: "%.3f-%.3f", $0.start, $0.end) }.joined(separator: ",")
-        return "v3|\(fps)|\(stamp(screenURL))|\(stamp(cameraURL))|\(stamp(micURL))|\(cutsSig)"
+        return "v4|\(fps)|\(stamp(screenURL))|\(stamp(cameraURL))|\(stamp(micURL))|\(cutsSig)"
     }
 
     // MARK: - Toolkit Bridge Helpers (editor.py & remap-transcript.py)
