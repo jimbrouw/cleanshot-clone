@@ -339,13 +339,15 @@ public enum StudioReviewArtifactsLoader {
             for (idx, item) in rawIssues.enumerated() {
                 let layer = (item["layer"] as? String) ?? (item["source"] as? String) ?? "qa"
                 let sev = ((item["severity"] as? String) ?? "medium").uppercased()
-                let msg = (item["message"] as? String) ?? (item["summary"] as? String) ?? (item["code"] as? String) ?? "Issue detected"
-                let t = (item["timestamp"] as? Double)
-                    ?? (item["time"] as? Double)
-                    ?? (item["start"] as? Double)
-                    ?? (item["t"] as? Double)
+                let msg = (item["message"] as? String) ?? (item["summary"] as? String) ?? (item["description"] as? String) ?? (item["code"] as? String) ?? "Issue detected"
+                let timeWindow = item["timeWindow"] as? [String: Any]
+                let t = numericDouble(timeWindow?["start"])
+                    ?? numericDouble(item["timestamp"])
+                    ?? numericDouble(item["time"])
+                    ?? numericDouble(item["start"])
+                    ?? numericDouble(item["t"])
                 issues.append(ParsedQAIssue(
-                    id: "issue-\(idx)",
+                    id: (item["id"] as? String) ?? "issue-\(idx)",
                     layer: layer,
                     severity: sev,
                     message: msg,
@@ -368,10 +370,10 @@ public enum StudioReviewArtifactsLoader {
             let status = (entry?["status"] as? String) ?? "skipped"
             var metrics: [String] = []
             if let stats = entry?["metrics"] as? [String: Any] ?? entry?["stats"] as? [String: Any] ?? entry {
-                if let lufs = stats["integratedLufs"] as? Double ?? stats["lufs"] as? Double {
+                if let lufs = numericDouble(stats["integratedLufs"]) ?? numericDouble(stats["lufs"]) {
                     metrics.append(String(format: "%.1f LUFS", lufs))
                 }
-                if let peak = stats["truePeakDb"] as? Double ?? stats["maxVolumeDb"] as? Double {
+                if let peak = numericDouble(stats["truePeakDb"]) ?? numericDouble(stats["truePeak"]) ?? numericDouble(stats["maxVolumeDb"]) {
                     metrics.append(String(format: "Peak %.1f dB", peak))
                 }
                 if let black = stats["blackFrames"] as? Int {
@@ -385,6 +387,8 @@ public enum StudioReviewArtifactsLoader {
                 }
                 if let summary = entry?["summary"] as? String, !summary.isEmpty {
                     metrics.append(summary)
+                } else if let reason = entry?["reason"] as? String, !reason.isEmpty {
+                    metrics.append(reason)
                 }
             }
             let count = issues.filter { $0.layer.lowercased().contains(key) }.count
@@ -420,5 +424,12 @@ public enum StudioReviewArtifactsLoader {
             issues: issues,
             contactSheetImagePaths: Array(NSOrderedSet(array: stills).compactMap { $0 as? String })
         )
+    }
+
+    private static func numericDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        return nil
     }
 }

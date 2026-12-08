@@ -71,6 +71,13 @@ struct CinemaStageView: View {
         .onReceive(model.player.publisher(for: \.timeControlStatus)) { status in
             isPlaying = (status == .playing)
         }
+        .onChange(of: model.isCommentComposerOpen) { _, isOpen in
+            if isOpen {
+                DispatchQueue.main.async {
+                    commentFieldFocused = true
+                }
+            }
+        }
     }
 
     // MARK: - Top Track & Status Strip
@@ -393,7 +400,7 @@ struct CinemaStageView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Label("Pin at \(model.formattedPlayhead)", systemImage: "mappin.and.ellipse")
+                    Label("Pin at \(model.formattedComposerTime)", systemImage: "mappin.and.ellipse")
                         .font(.caption.monospacedDigit().weight(.bold))
                         .foregroundStyle(.orange)
                     Text("· PNG frame grab captured")

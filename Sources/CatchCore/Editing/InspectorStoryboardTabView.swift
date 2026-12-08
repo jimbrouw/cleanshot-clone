@@ -196,7 +196,7 @@ struct InspectorStoryboardTabView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
             } else {
-                Text("Click any word to seek. Shift-click another word to select a span to cut (cumulative EDL) or attach a card/callout/zoom.")
+                Text("Click any word to seek. Drag across words (or Shift-click) to select a span to cut (cumulative EDL) or attach a card/callout/zoom.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
@@ -204,7 +204,7 @@ struct InspectorStoryboardTabView: View {
                     selectionActionBar(range: range)
                 }
 
-                // Flow-wrapped interactive word chips
+                // Flow-wrapped interactive word chips with click-to-seek + drag-select + Shift-click
                 WordTranscriptFlowView(
                     words: activeWordList,
                     playhead: model.playhead,
@@ -218,6 +218,13 @@ struct InspectorStoryboardTabView: View {
                         } else {
                             selectionAnchorIndex = index
                             selectionEndIndex = index
+                        }
+                    },
+                    onDragSelect: { anchorIdx, currentIdx in
+                        selectionAnchorIndex = anchorIdx
+                        selectionEndIndex = currentIdx
+                        if anchorIdx >= 0, anchorIdx < activeWordList.count {
+                            model.seek(to: activeWordList[anchorIdx].start, pause: true)
                         }
                     }
                 )
@@ -345,7 +352,36 @@ struct InspectorStoryboardTabView: View {
     }
 }
 
-// MARK: - Wrapping Word Transcript Flow Layout
+// MARK: - Wrapping Word Transcript Flow Layout (Click-to-Seek + Drag-Select + Shift-Click)
+
+public enum WordTranscriptHitTester {
+    public static func wordIndex(at point: CGPoint, frames: [Int: CGRect]) -> Int? {
+        if let exact = frames.first(where: { $0.value.insetBy(dx: -3, dy: -3).contains(point) }) {
+            return exact.key
+        }
+        // Fallback: closest word on the same line, or globally closest center
+        var bestIdx: Int?
+        var bestDist = CGFloat.greatestFiniteMagnitude
+        for (idx, rect) in frames {
+            let dx = max(0, max(rect.minX - point.x, point.x - rect.maxX))
+            let dy = max(0, max(rect.minY - point.y, point.y - rect.maxY))
+            // Weight vertical distance heavier so dragging stays on the intended line
+            let dist = dx + dy * 4.0
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = idx
+            }
+        }
+        return bestIdx
+    }
+}
+
+private struct WordChipFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
 
 private struct WordTranscriptFlowView: View {
     let words: [TranscriptWord]
@@ -353,6 +389,10 @@ private struct WordTranscriptFlowView: View {
     let selectedRange: ClosedRange<Int>?
     let edlCuts: [CatchEDLCut]
     let onTapWord: (Int, Bool) -> Void
+    let onDragSelect: (Int, Int) -> Void
+
+    @State private var wordFrames: [Int: CGRect] = [:]
+    @State private var dragStartIndex: Int?
 
     var body: some View {
         FlowWrapLayout(horizontalSpacing: 4, verticalSpacing: 5) {
@@ -377,9 +417,36 @@ private struct WordTranscriptFlowView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help("\(HyperFramesFrameMarker.formatTimecode(word.start)) – \(HyperFramesFrameMarker.formatTimecode(word.end)) (Shift-click to select range)")
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: WordChipFramesPreferenceKey.self,
+                            value: [idx: proxy.frame(in: .named("wordTranscriptFlow"))]
+                        )
+                    }
+                )
+                .help("\(HyperFramesFrameMarker.formatTimecode(word.start)) – \(HyperFramesFrameMarker.formatTimecode(word.end)) (Drag or Shift-click to select range)")
             }
         }
+        .coordinateSpace(name: "wordTranscriptFlow")
+        .onPreferenceChange(WordChipFramesPreferenceKey.self) { frames in
+            wordFrames = frames
+        }
+        .gesture(
+            DragGesture(minimumDistance: 6, coordinateSpace: .named("wordTranscriptFlow"))
+                .onChanged { value in
+                    if dragStartIndex == nil {
+                        dragStartIndex = WordTranscriptHitTester.wordIndex(at: value.startLocation, frames: wordFrames)
+                    }
+                    if let anchor = dragStartIndex,
+                       let current = WordTranscriptHitTester.wordIndex(at: value.location, frames: wordFrames) {
+                        onDragSelect(anchor, current)
+                    }
+                }
+                .onEnded { _ in
+                    dragStartIndex = nil
+                }
+        )
     }
 
     private func wordBackground(isCurrent: Bool, isSelected: Bool, isCut: Bool) -> Color {

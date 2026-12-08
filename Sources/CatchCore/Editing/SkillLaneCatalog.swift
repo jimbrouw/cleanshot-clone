@@ -59,6 +59,8 @@ public struct SkillEditPromptContext: Sendable {
     public let openRevisionNotes: [RevisionLedgerNote]
     public let isRevisionRound: Bool
     public let revisionFrameGrabPaths: [String: String] // noteID -> PNG path
+    public let mcpScriptPath: String?
+    public let mcpSocketPath: String
 
     public init(
         lane: SkillLaneDefinition,
@@ -72,7 +74,9 @@ public struct SkillEditPromptContext: Sendable {
         customInstructions: String = "",
         openRevisionNotes: [RevisionLedgerNote] = [],
         isRevisionRound: Bool = false,
-        revisionFrameGrabPaths: [String: String] = [:]
+        revisionFrameGrabPaths: [String: String] = [:],
+        mcpScriptPath: String? = nil,
+        mcpSocketPath: String = "/tmp/catch-studio-\(getuid())/bridge.sock"
     ) {
         self.lane = lane
         self.takeURL = takeURL
@@ -86,6 +90,25 @@ public struct SkillEditPromptContext: Sendable {
         self.openRevisionNotes = openRevisionNotes
         self.isRevisionRound = isRevisionRound
         self.revisionFrameGrabPaths = revisionFrameGrabPaths
+        self.mcpScriptPath = mcpScriptPath ?? Self.resolveDefaultMCPScriptPath(toolkitRoot: toolkitRoot)
+        self.mcpSocketPath = mcpSocketPath
+    }
+
+    public static func resolveDefaultMCPScriptPath(toolkitRoot: URL?) -> String? {
+        if let toolkitRoot {
+            // toolkitRoot is usually <repo>/Tools/video-editor-agent
+            let repoRoot = toolkitRoot.deletingLastPathComponent().deletingLastPathComponent()
+            let candidate = repoRoot.appendingPathComponent("scripts/catch-studio-mcp.py")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate.path
+            }
+        }
+        let cwdCandidate = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("scripts/catch-studio-mcp.py")
+        if FileManager.default.fileExists(atPath: cwdCandidate.path) {
+            return cwdCandidate.path
+        }
+        return nil
     }
 }
 
@@ -239,6 +262,20 @@ public enum SkillLaneCatalog {
         return lanes.first(where: { $0.primarySkillSlug == raw || $0.editorPyLane == raw }) ?? lanes[0]
     }
 
+    /// Returns any missing `SKILL.md` URLs across all 9 registered lanes for `toolkitRoot`.
+    public static func missingSkillPaths(toolkitRoot: URL) -> [URL] {
+        var missing: [URL] = []
+        var seen = Set<String>()
+        for lane in lanes {
+            for url in lane.skillMarkdownURLs(toolkitRoot: toolkitRoot) {
+                if seen.insert(url.path).inserted, !FileManager.default.fileExists(atPath: url.path) {
+                    missing.append(url)
+                }
+            }
+        }
+        return missing
+    }
+
     /// Builds a structured prompt for local agent CLIs (`claude`, `codex`) or external IDE handoff,
     /// injecting `catch-studio` MCP tools, exact `SKILL.md` paths, Brand Kit, Reference Reel,
     /// crop preference, and open revision notes + frame grabs.
@@ -320,6 +357,22 @@ public enum SkillLaneCatalog {
             }
             lines.append("- Update `\(RevisionLedgerStore.ledgerFileURL(in: context.projectDir).path)` with before/after frame evidence for every addressed note.")
         }
+
+        lines.append("")
+        lines.append("## Catch Studio MCP Configuration")
+        let mcpScript = context.mcpScriptPath ?? "scripts/catch-studio-mcp.py"
+        lines.append("- Bridge Socket: `\(context.mcpSocketPath)`")
+        lines.append("- MCP Server Entry (`catch-studio`):")
+        lines.append("```json")
+        lines.append("{")
+        lines.append("  \"mcpServers\": {")
+        lines.append("    \"catch-studio\": {")
+        lines.append("      \"command\": \"/opt/homebrew/bin/python3\",")
+        lines.append("      \"args\": [\"\(mcpScript)\"]")
+        lines.append("    }")
+        lines.append("  }")
+        lines.append("}")
+        lines.append("```")
 
         lines.append("")
         lines.append("## Execution Contract")

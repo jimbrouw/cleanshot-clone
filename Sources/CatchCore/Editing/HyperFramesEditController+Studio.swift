@@ -279,6 +279,7 @@ public extension HyperFramesEditController {
         let refReel = self.referenceReelInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let notesSnapshot = self.openRevisionNotes
         let priorVersion = self.activeVersionLabel
+        let priorVersionIDs = Set(historyStore.editedVersions(forSourceTakePath: primaryURL.path).map(\.version))
 
         do {
             try checkNotCancelled(token)
@@ -411,7 +412,12 @@ public extension HyperFramesEditController {
             let notesLabel = isRevisionRound
                 ? "Revision Round (\(notesSnapshot.count) notes · \(lane.title))"
                 : "Skill Edit: \(lane.title)"
-            let imported = try autoImportLatestUnregisteredRender(in: projectDir, notes: notesLabel)
+            var imported = try autoImportLatestUnregisteredRender(in: projectDir, notes: notesLabel)
+            if imported == nil {
+                // Also detect versions registered directly by the agent over MCP (`import_edited_take`)
+                let currentVersions = historyStore.editedVersions(forSourceTakePath: primaryURL.path)
+                imported = currentVersions.last(where: { !priorVersionIDs.contains($0.version) })
+            }
 
             // Populate before/after frame evidence in revision-ledger.json for every open note addressed
             if isRevisionRound, let imported {
@@ -502,14 +508,21 @@ public extension HyperFramesEditController {
         fps: Double,
         duration: Double,
         videoURL: URL,
-        author: String = "Reviewer"
+        author: String = "Reviewer",
+        existingFrameGrabPath: String? = nil
     ) -> RevisionLedgerNote? {
         let projectDir = resolvedProjectDir
         let version = activeVersionLabel
         let pin = RevisionLedgerStore.framePin(time: timeSeconds, fps: fps, duration: duration)
-        let grabURL = RevisionLedgerStore.frameGrabsDirURL(in: projectDir)
-            .appendingPathComponent("pin-\(version)-f\(pin.frame)-\(UUID().uuidString.prefix(6)).png")
-        let captured = RevisionLedgerStore.captureFrameGrabPNG(from: videoURL, at: pin.t, destinationURL: grabURL)
+        let resolvedGrabPath: String?
+        if let existing = existingFrameGrabPath, FileManager.default.fileExists(atPath: existing) {
+            resolvedGrabPath = existing
+        } else {
+            let grabURL = RevisionLedgerStore.frameGrabsDirURL(in: projectDir)
+                .appendingPathComponent("pin-\(version)-f\(pin.frame)-\(UUID().uuidString.prefix(6)).png")
+            let captured = RevisionLedgerStore.captureFrameGrabPNG(from: videoURL, at: pin.t, destinationURL: grabURL)
+            resolvedGrabPath = captured ? grabURL.path : nil
+        }
 
         do {
             let (doc, note) = try RevisionLedgerStore.addNote(
@@ -520,7 +533,7 @@ public extension HyperFramesEditController {
                 duration: duration,
                 text: text,
                 author: author,
-                frameGrabPath: captured ? grabURL.path : nil
+                frameGrabPath: resolvedGrabPath
             )
             revisionLedger = doc
             refreshStudioWorkspaceState()
@@ -729,9 +742,18 @@ public extension HyperFramesEditController {
 
     // MARK: - Delivery Helpers (SRT/VTT, Premiere CSV/MD, CapCut, here.now)
 
-    func exportRemappedSubtitles(format: String) { // "srt" | "vtt"
+    func exportRemappedSubtitles(format: String) {
+        exportRemappedSubtitles(format: format, fallbackCues: [])
+    }
+
+    internal func exportRemappedSubtitles(format: String, fallbackCues: [CaptionCue]) { // "srt" | "vtt"
         let words = outputWords.isEmpty ? sourceWords : outputWords
-        guard !words.isEmpty else {
+        let cues: [CaptionCue]
+        if !words.isEmpty {
+            cues = Self.buildSubtitleCues(from: words, maxWordsPerCue: activeBrandKit?.captionConfig.maxWordsPerLine ?? 5)
+        } else if !fallbackCues.isEmpty {
+            cues = fallbackCues
+        } else {
             jobState = .failed("Generate a transcript before exporting subtitles.")
             return
         }
@@ -745,7 +767,6 @@ public extension HyperFramesEditController {
         panel.nameFieldStringValue = "\(stem)-\(activeVersionLabel).\(format)"
         guard panel.runModal() == .OK, let dest = panel.url else { return }
 
-        let cues = Self.buildSubtitleCues(from: words, maxWordsPerCue: activeBrandKit?.captionConfig.maxWordsPerLine ?? 5)
         let content = format == "vtt" ? Self.formatVTT(cues) : TakeCaptions.srt(cues)
         do {
             try content.write(to: dest, atomically: true, encoding: .utf8)

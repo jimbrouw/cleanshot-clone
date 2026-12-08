@@ -54,7 +54,7 @@ public final class TakeReviewWindowController {
             window.collectionBehavior.insert(.fullScreenPrimary)
             window.setFrameAutosaveName("CatchTakeReviewStudioWindow")
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: TakeReviewStudioWorkspaceView(model: model))
+            window.contentView = NSHostingView(rootView: TakeReviewStudioWorkspaceView(model: model, hostWindow: window))
             self.windows.removeAll { !$0.isVisible }
             self.windows.append(window)
             window.makeKeyAndOrderFront(nil)
@@ -186,6 +186,8 @@ final class TakeReviewModel: ObservableObject {
     @Published var isCommentComposerOpen: Bool = false
     @Published var composerCommentText: String = ""
     @Published var composerFrameGrabImage: NSImage?
+    @Published private(set) var composerCapturedTime: Double?
+    @Published private(set) var composerFrameGrabPath: String?
     private var compareSourceURL: URL?
 
     private var timeObserver: Any?
@@ -443,46 +445,78 @@ final class TakeReviewModel: ObservableObject {
 
     // MARK: - Inline Frame Comment Composer (`C`)
 
+    var formattedComposerTime: String {
+        let t = composerCapturedTime ?? playhead
+        let fps = max(1.0, nominalFPS.isFinite ? nominalFPS : 30.0)
+        let f = Int((max(0, t) * fps).rounded())
+        return "\(HyperFramesFrameMarker.formatTimecode(t)) · f\(f)"
+    }
+
     func openInlineCommentComposer() {
         player.pause()
         comparePlayer.pause()
-        isCommentComposerOpen = true
+        // Clean up any abandoned previous draft grab before capturing a fresh one
+        if let oldGrab = composerFrameGrabPath {
+            try? FileManager.default.removeItem(atPath: oldGrab)
+            composerFrameGrabPath = nil
+        }
         let currentURL = source
         let t = playhead
+        let fps = nominalFPS
+        let dur = max(duration, 0.1)
+        let projectDir = hyperFrames.resolvedProjectDir
+        let version = hyperFrames.activeVersionLabel
+        let pin = RevisionLedgerStore.framePin(time: t, fps: fps, duration: dur)
+        let grabURL = RevisionLedgerStore.frameGrabsDirURL(in: projectDir)
+            .appendingPathComponent("pin-\(version)-f\(pin.frame)-\(UUID().uuidString.prefix(6)).png")
+
+        composerCapturedTime = pin.t
+        composerFrameGrabImage = nil
+        isCommentComposerOpen = true
+
         Task.detached(priority: .userInitiated) {
-            let asset = AVURLAsset(url: currentURL)
-            let gen = AVAssetImageGenerator(asset: asset)
-            gen.appliesPreferredTrackTransform = true
-            gen.maximumSize = CGSize(width: 320, height: 320)
-            gen.requestedTimeToleranceBefore = .zero
-            gen.requestedTimeToleranceAfter = .zero
-            let cm = CMTime(seconds: max(0, t), preferredTimescale: 600)
-            let cg = (try? gen.copyCGImage(at: cm, actualTime: nil))
-                ?? (try? gen.copyCGImage(at: .zero, actualTime: nil))
-            let img = cg.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            let captured = RevisionLedgerStore.captureFrameGrabPNG(
+                from: currentURL,
+                at: pin.t,
+                destinationURL: grabURL
+            )
+            let img = captured ? NSImage(contentsOfFile: grabURL.path) : nil
             await MainActor.run { [weak self] in
-                self?.composerFrameGrabImage = img
+                guard let self, self.isCommentComposerOpen else {
+                    if captured { try? FileManager.default.removeItem(at: grabURL) }
+                    return
+                }
+                self.composerFrameGrabPath = captured ? grabURL.path : nil
+                self.composerFrameGrabImage = img
             }
         }
     }
 
-    func closeInlineCommentComposer() {
+    func closeInlineCommentComposer(preserveCapturedFile: Bool = false) {
+        if !preserveCapturedFile, let grabPath = composerFrameGrabPath {
+            try? FileManager.default.removeItem(atPath: grabPath)
+        }
         isCommentComposerOpen = false
         composerCommentText = ""
         composerFrameGrabImage = nil
+        composerCapturedTime = nil
+        composerFrameGrabPath = nil
     }
 
     func submitInlineComment() {
         let trimmed = composerCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let targetTime = composerCapturedTime ?? playhead
+        let preCapturedPath = composerFrameGrabPath
         _ = hyperFrames.addRevisionNote(
             text: trimmed,
-            at: playhead,
+            at: targetTime,
             fps: nominalFPS,
             duration: max(duration, 0.1),
-            videoURL: source
+            videoURL: source,
+            existingFrameGrabPath: preCapturedPath
         )
-        closeInlineCommentComposer()
+        closeInlineCommentComposer(preserveCapturedFile: true)
     }
 
     private func replacePlaybackSource(with targetURL: URL, resetTrimmedCopy: Bool) {
@@ -747,18 +781,101 @@ enum TakeTrimmer {
     }
 }
 
+// MARK: - Studio Keyboard Shortcut Router (Testable & Text-Input Focus Safe)
+
+public enum TakeReviewShortcutAction: Equatable, Sendable {
+    case togglePlayPause
+    case stepFrame(Int)
+    case stepSeconds(Double)
+    case setInPoint
+    case setOutPoint
+    case openCommentComposer
+    case closeCommentComposer
+    case openTimelineStudio
+    case passThrough
+}
+
+public enum TakeReviewKeyboardRouter {
+    /// Returns true when the active responder is a text input (TextField, TextEditor, NSTextField, NSTextView, NSSearchField, etc.).
+    public static func isTextInputFocused(_ firstResponder: NSResponder?) -> Bool {
+        guard let responder = firstResponder else { return false }
+        if responder is NSText || responder is NSTextView || responder is NSTextField {
+            return true
+        }
+        return false
+    }
+
+    public static func route(
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?,
+        modifierFlags: NSEvent.ModifierFlags,
+        firstResponder: NSResponder?,
+        isCommentComposerOpen: Bool,
+        isTargetWindowKey: Bool = true
+    ) -> TakeReviewShortcutAction {
+        guard isTargetWindowKey else { return .passThrough }
+
+        // Suppress all playback/editing shortcuts while a text field / text view has focus.
+        // Only Escape closes the inline comment composer.
+        if isTextInputFocused(firstResponder) {
+            if keyCode == 53 && isCommentComposerOpen {
+                return .closeCommentComposer
+            }
+            return .passThrough
+        }
+
+        let mods = modifierFlags.intersection([.command, .option, .control, .shift])
+
+        // ⌘E -> Open Timeline Studio
+        if mods == .command, charactersIgnoringModifiers?.lowercased() == "e" {
+            return .openTimelineStudio
+        }
+
+        // Ignore other Cmd/Opt/Ctrl combinations
+        if !mods.isDisjoint(with: [.command, .option, .control]) {
+            return .passThrough
+        }
+
+        switch keyCode {
+        case 49: // Space
+            return .togglePlayPause
+        case 123: // Left Arrow
+            return mods.contains(.shift) ? .stepSeconds(-1.0) : .stepFrame(-1)
+        case 124: // Right Arrow
+            return mods.contains(.shift) ? .stepSeconds(1.0) : .stepFrame(1)
+        case 53: // Esc
+            return isCommentComposerOpen ? .closeCommentComposer : .passThrough
+        default:
+            break
+        }
+
+        switch charactersIgnoringModifiers?.lowercased() {
+        case "c":
+            return .openCommentComposer
+        case "i":
+            return .setInPoint
+        case "o":
+            return .setOutPoint
+        default:
+            return .passThrough
+        }
+    }
+}
+
 // MARK: - 2-Column Native macOS Studio Workspace (`HSplitView` + Unified Toolbar + Keyboard Shortcuts)
 
 private struct TakeReviewStudioWorkspaceView: View {
     @ObservedObject var model: TakeReviewModel
     @ObservedObject var controller: HyperFramesEditController
+    weak var hostWindow: NSWindow?
     @State private var selectedTab: StudioInspectorTab = .create
     @State private var highlightedNoteID: String?
     @State private var keyMonitor: Any?
 
-    init(model: TakeReviewModel) {
+    init(model: TakeReviewModel, hostWindow: NSWindow? = nil) {
         self.model = model
         self.controller = model.hyperFrames
+        self.hostWindow = hostWindow
     }
 
     var body: some View {
@@ -893,70 +1010,51 @@ private struct TakeReviewStudioWorkspaceView: View {
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Do not intercept typing when a text field / text view has focus
-            if let responder = NSApp.keyWindow?.firstResponder,
-               responder is NSTextView || responder is NSTextField {
-                if event.keyCode == 53 && model.isCommentComposerOpen { // Esc closes composer
-                    model.closeInlineCommentComposer()
-                    return nil
-                }
-                return event
+            let isTargetKey: Bool
+            if let host = hostWindow {
+                isTargetKey = (NSApp.keyWindow === host && host.attachedSheet == nil)
+            } else {
+                isTargetKey = (NSApp.keyWindow?.attachedSheet == nil)
             }
 
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let action = TakeReviewKeyboardRouter.route(
+                keyCode: event.keyCode,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                modifierFlags: event.modifierFlags,
+                firstResponder: NSApp.keyWindow?.firstResponder,
+                isCommentComposerOpen: model.isCommentComposerOpen,
+                isTargetWindowKey: isTargetKey
+            )
 
-            // ⌘E -> Open Timeline Studio
-            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "e" {
+            switch action {
+            case .passThrough:
+                return event
+            case .togglePlayPause:
+                model.togglePlayPause()
+                return nil
+            case .stepFrame(let delta):
+                model.stepFrame(by: delta)
+                return nil
+            case .stepSeconds(let delta):
+                model.stepSeconds(by: delta)
+                return nil
+            case .setInPoint:
+                model.setStartToPlayhead()
+                return nil
+            case .setOutPoint:
+                model.setEndToPlayhead()
+                return nil
+            case .openCommentComposer:
+                model.openInlineCommentComposer()
+                return nil
+            case .closeCommentComposer:
+                model.closeInlineCommentComposer()
+                return nil
+            case .openTimelineStudio:
                 controller.openHyperFramesStudio(
                     brandKitSlug: controller.selectedBrandKitSlug.isEmpty ? nil : controller.selectedBrandKitSlug
                 )
                 return nil
-            }
-
-            // Ignore other Cmd/Opt/Ctrl combinations
-            if !mods.isDisjoint(with: [.command, .option, .control]) {
-                return event
-            }
-
-            switch event.keyCode {
-            case 49: // Space
-                model.togglePlayPause()
-                return nil
-            case 123: // Left Arrow
-                if mods.contains(.shift) {
-                    model.stepSeconds(by: -1.0)
-                } else {
-                    model.stepFrame(by: -1)
-                }
-                return nil
-            case 124: // Right Arrow
-                if mods.contains(.shift) {
-                    model.stepSeconds(by: 1.0)
-                } else {
-                    model.stepFrame(by: 1)
-                }
-                return nil
-            case 53: // Esc
-                if model.isCommentComposerOpen {
-                    model.closeInlineCommentComposer()
-                    return nil
-                }
-            default:
-                break
-            }
-
-            switch event.charactersIgnoringModifiers?.lowercased() {
-            case "c":
-                model.openInlineCommentComposer()
-                return nil
-            case "i":
-                model.setStartToPlayhead()
-                return nil
-            case "o":
-                model.setEndToPlayhead()
-                return nil
-            default:
-                return event
             }
         }
     }

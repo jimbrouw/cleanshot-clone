@@ -57,11 +57,13 @@ public struct VideoThumbnailEntry: @unchecked Sendable {
     public let image: NSImage?
     public let metadata: VideoThumbnailMetadata
     public let modifiedAt: TimeInterval
+    public let fileSize: Int64
 
-    public init(image: NSImage?, metadata: VideoThumbnailMetadata, modifiedAt: TimeInterval) {
+    public init(image: NSImage?, metadata: VideoThumbnailMetadata, modifiedAt: TimeInterval, fileSize: Int64 = 0) {
         self.image = image
         self.metadata = metadata
         self.modifiedAt = modifiedAt
+        self.fileSize = fileSize
     }
 }
 
@@ -109,8 +111,8 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         let std = url.standardizedFileURL
         let key = cacheKey(for: std, maxPixelDimension: maxPixelDimension)
         guard let boxed = cache.object(forKey: key as NSString) else { return nil }
-        let mod = Self.modificationTimestamp(for: std)
-        if abs(boxed.entry.modifiedAt - mod) < 0.001 {
+        let stamp = Self.fileStamp(for: std)
+        if abs(boxed.entry.modifiedAt - stamp.modifiedAt) < 0.001 && boxed.entry.fileSize == stamp.fileSize {
             return boxed.entry
         }
         cache.removeObject(forKey: key as NSString)
@@ -194,18 +196,21 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         "\(url.path)#\(Int(maxPixelDimension.rounded()))"
     }
 
-    private static func modificationTimestamp(for url: URL) -> TimeInterval {
+    private static func fileStamp(for url: URL) -> (modifiedAt: TimeInterval, fileSize: Int64) {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let mod = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        return (mod, size)
     }
 
     private static func generateEntry(for url: URL, maxPixelDimension: CGFloat) async -> VideoThumbnailEntry {
-        let mod = modificationTimestamp(for: url)
+        let stamp = fileStamp(for: url)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return VideoThumbnailEntry(
                 image: nil,
                 metadata: VideoThumbnailMetadata(durationSeconds: 0, naturalWidth: 0, naturalHeight: 0),
-                modifiedAt: mod
+                modifiedAt: stamp.modifiedAt,
+                fileSize: stamp.fileSize
             )
         }
 
@@ -230,7 +235,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         )
 
         guard width > 0, height > 0 else {
-            return VideoThumbnailEntry(image: nil, metadata: metadata, modifiedAt: mod)
+            return VideoThumbnailEntry(image: nil, metadata: metadata, modifiedAt: stamp.modifiedAt, fileSize: stamp.fileSize)
         }
 
         let generator = AVAssetImageGenerator(asset: asset)
@@ -249,7 +254,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
             nsImage = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         }
 
-        return VideoThumbnailEntry(image: nsImage, metadata: metadata, modifiedAt: mod)
+        return VideoThumbnailEntry(image: nsImage, metadata: metadata, modifiedAt: stamp.modifiedAt, fileSize: stamp.fileSize)
     }
 }
 

@@ -7,15 +7,18 @@ import UniformTypeIdentifiers
 public final class VideoStudioHomeWindowController {
     public static let shared = VideoStudioHomeWindowController()
     private var window: NSWindow?
+    private var model: VideoStudioHomeModel?
 
     public func show() {
         DispatchQueue.main.async {
             if let window = self.window {
+                self.model?.refresh()
                 window.makeKeyAndOrderFront(nil)
                 NSApp.activate(ignoringOtherApps: true)
                 return
             }
             let model = VideoStudioHomeModel()
+            self.model = model
             let win = NSWindow(
                 contentRect: NSRect(x: 120, y: 90, width: 1120, height: 760),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable],

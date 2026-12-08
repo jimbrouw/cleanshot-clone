@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreMedia
 import CoreVideo
@@ -61,16 +62,18 @@ final class VideoStudioUXv2Tests: XCTestCase {
 
         if let toolkitPath {
             let root = URL(fileURLWithPath: toolkitPath, isDirectory: true)
-            for lane in SkillLaneCatalog.lanes {
-                let urls = lane.skillMarkdownURLs(toolkitRoot: root)
-                XCTAssertFalse(urls.isEmpty)
-                for url in urls {
-                    XCTAssertTrue(
-                        FileManager.default.fileExists(atPath: url.path),
-                        "Missing vendored SKILL.md for lane \(lane.id.rawValue): \(url.path)"
-                    )
-                }
-            }
+            XCTAssertTrue(
+                SkillLaneCatalog.missingSkillPaths(toolkitRoot: root).isEmpty,
+                "All 9 skill lanes must map to existing vendored SKILL.md files"
+            )
+            // Negative guard: an empty toolkit directory must report missing SKILL.md paths
+            let emptyDir = FileManager.default.temporaryDirectory.appendingPathComponent("CatchEmptyToolkit-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: emptyDir) }
+            XCTAssertFalse(
+                SkillLaneCatalog.missingSkillPaths(toolkitRoot: emptyDir).isEmpty,
+                "missingSkillPaths must detect missing SKILL.md files"
+            )
 
             let kit = BrandKit.catchCreatorDefault()
             let sampleNote = RevisionLedgerNote(
@@ -110,6 +113,9 @@ final class VideoStudioUXv2Tests: XCTestCase {
             XCTAssertTrue(prompt.contains("note-abc12345"))
             XCTAssertTrue(prompt.contains("/tmp/grab-f216.png"))
             XCTAssertTrue(prompt.contains("catch-studio"))
+            XCTAssertTrue(prompt.contains("## Catch Studio MCP Configuration"))
+            XCTAssertTrue(prompt.contains("catch-studio-mcp.py"))
+            XCTAssertTrue(prompt.contains("mcpServers"))
         }
     }
 
@@ -277,12 +283,27 @@ final class VideoStudioUXv2Tests: XCTestCase {
         try await writeSyntheticMP4(to: landscapeURL, width: 640, height: 360, durationSeconds: 2.2)
         try await writeSyntheticMP4(to: verticalURL, width: 360, height: 640, durationSeconds: 1.4)
 
+        // Verify cache miss before first load, cache hit after load, and invalidation when file changes
         let cache = VideoThumbnailCache()
+        XCTAssertNil(cache.cachedEntry(for: landscapeURL, maxPixelDimension: 320), "Expected cache miss before first load")
+
         let entry1 = await cache.thumbnail(for: landscapeURL, maxPixelDimension: 320)
         XCTAssertNotNil(entry1.image)
         XCTAssertEqual(entry1.metadata.aspectRatioLabel, "16:9")
         XCTAssertGreaterThan(entry1.metadata.durationSeconds, 1.5)
-        XCTAssertNotNil(cache.cachedEntry(for: landscapeURL, maxPixelDimension: 320))
+        XCTAssertNotNil(cache.cachedEntry(for: landscapeURL, maxPixelDimension: 320), "Expected cache hit after first load")
+
+        // Overwrite file with different geometry & bump mtime -> cache must invalidate
+        try await writeSyntheticMP4(to: landscapeURL, width: 360, height: 640, durationSeconds: 3.2)
+        let futureDate = Date().addingTimeInterval(5.0)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: landscapeURL.path)
+        XCTAssertNil(cache.cachedEntry(for: landscapeURL, maxPixelDimension: 320), "Expected cache invalidation after file changed")
+
+        let reloadedEntry = await cache.thumbnail(for: landscapeURL, maxPixelDimension: 320)
+        XCTAssertEqual(reloadedEntry.metadata.aspectRatioLabel, "9:16")
+        XCTAssertGreaterThan(reloadedEntry.metadata.durationSeconds, 2.5)
+        // Restore original landscape clip for subsequent assertions
+        try await writeSyntheticMP4(to: landscapeURL, width: 640, height: 360, durationSeconds: 2.2)
 
         let entry2 = await cache.thumbnail(for: verticalURL, maxPixelDimension: 320)
         XCTAssertNotNil(entry2.image)
@@ -438,5 +459,177 @@ final class VideoStudioUXv2Tests: XCTestCase {
             return XCTFail("Missing -ar 48000 flag to prevent 96 kHz loudnorm upsampling")
         }
         XCTAssertEqual(args[arIdx + 1], "48000")
+    }
+
+    // MARK: - 7. Review Window Keyboard Shortcuts & Text-Field Focus Suppression
+
+    @MainActor
+    func testKeyboardShortcutsFireWhenUnfocusedAndAreSuppressedWhileTextFieldHasFocus() {
+        // Unfocused (no firstResponder): every studio shortcut routes cleanly
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 49, charactersIgnoringModifiers: " ", modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false), .togglePlayPause)
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 123, charactersIgnoringModifiers: nil, modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false), .stepFrame(-1))
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 124, charactersIgnoringModifiers: nil, modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false), .stepFrame(1))
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 123, charactersIgnoringModifiers: nil, modifierFlags: [.shift], firstResponder: nil, isCommentComposerOpen: false), .stepSeconds(-1.0))
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 124, charactersIgnoringModifiers: nil, modifierFlags: [.shift], firstResponder: nil, isCommentComposerOpen: false), .stepSeconds(1.0))
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 34, charactersIgnoringModifiers: "i", modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false), .setInPoint)
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 31, charactersIgnoringModifiers: "o", modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false), .setOutPoint)
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 8, charactersIgnoringModifiers: "c", modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false), .openCommentComposer)
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 14, charactersIgnoringModifiers: "e", modifierFlags: [.command], firstResponder: nil, isCommentComposerOpen: false), .openTimelineStudio)
+
+        // When NSTextField or NSTextView (AppKit field editor) has focus, ALL shortcuts must be suppressed
+        let textField = NSTextField()
+        let textView = NSTextView()
+        for responder in [textField as NSResponder, textView as NSResponder] {
+            XCTAssertTrue(TakeReviewKeyboardRouter.isTextInputFocused(responder))
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 49, charactersIgnoringModifiers: " ", modifierFlags: [], firstResponder: responder, isCommentComposerOpen: false), .passThrough)
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 123, charactersIgnoringModifiers: nil, modifierFlags: [], firstResponder: responder, isCommentComposerOpen: false), .passThrough)
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 124, charactersIgnoringModifiers: nil, modifierFlags: [.shift], firstResponder: responder, isCommentComposerOpen: false), .passThrough)
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 34, charactersIgnoringModifiers: "i", modifierFlags: [], firstResponder: responder, isCommentComposerOpen: false), .passThrough)
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 31, charactersIgnoringModifiers: "o", modifierFlags: [], firstResponder: responder, isCommentComposerOpen: false), .passThrough)
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 8, charactersIgnoringModifiers: "c", modifierFlags: [], firstResponder: responder, isCommentComposerOpen: false), .passThrough)
+            // Escape still closes the inline composer when open
+            XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 53, charactersIgnoringModifiers: nil, modifierFlags: [], firstResponder: responder, isCommentComposerOpen: true), .closeCommentComposer)
+        }
+
+        // When another window or a sheet is active (isTargetWindowKey == false), shortcuts must not fire
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 49, charactersIgnoringModifiers: " ", modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false, isTargetWindowKey: false), .passThrough)
+        XCTAssertEqual(TakeReviewKeyboardRouter.route(keyCode: 8, charactersIgnoringModifiers: "c", modifierFlags: [], firstResponder: nil, isCommentComposerOpen: false, isTargetWindowKey: false), .passThrough)
+    }
+
+    // MARK: - 8. Stage Stepper Derived From .catch-edit Checkpoints & editor.py
+
+    func testStageStepperDerivesAllSixStagesFromCheckpointsAndEditorPy() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchStages-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let takeURL = tmp.appendingPathComponent("Lesson.mp4")
+        try await writeSyntheticMP4(to: takeURL, width: 640, height: 360, durationSeconds: 2.0)
+
+        let engine = CatchEditEngine()
+        let (state, _) = try engine.initEditProject(takeURL: takeURL, lane: "branded-ad-edit")
+        let projectDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+
+        // Initially: ingest is complete, downstream stages are pending
+        let initialStages = ProjectStageReader.readStages(in: projectDir, invokeEditorPy: false)
+        XCTAssertEqual(initialStages.count, 6)
+        XCTAssertEqual(initialStages.first(where: { $0.stage == .ingest })?.status, .complete)
+        XCTAssertEqual(initialStages.first(where: { $0.stage == .qa })?.status, .pending)
+
+        // Add STYLE-GUIDE.md, storyboard callout, render v1.mp4, QA report, and review index.html
+        try "# Style Guide".write(to: projectDir.appendingPathComponent("STYLE-GUIDE.md"), atomically: true, encoding: .utf8)
+        _ = try engine.addCallout(projectDir: projectDir, callout: CatchCalloutOverlay(start: 0.2, end: 1.5, text: "Key point"))
+        let renderV1 = CatchEditEngine.rendersDirURL(in: projectDir).appendingPathComponent("v1.mp4")
+        try FileManager.default.copyItem(at: takeURL, to: renderV1)
+        let qaV1Dir = CatchEditEngine.qaDirURL(in: projectDir).appendingPathComponent("v1", isDirectory: true)
+        try FileManager.default.createDirectory(at: qaV1Dir, withIntermediateDirectories: true)
+        try "{\"verdict\":\"PASS\",\"layers\":{},\"issues\":[]}".write(to: qaV1Dir.appendingPathComponent("qa-report.json"), atomically: true, encoding: .utf8)
+        try "<html></html>".write(to: CatchEditEngine.reviewDirURL(in: projectDir).appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+
+        let completedStages = ProjectStageReader.readStages(in: projectDir, invokeEditorPy: false)
+        XCTAssertEqual(completedStages.first(where: { $0.stage == .style })?.status, .complete)
+        XCTAssertEqual(completedStages.first(where: { $0.stage == .storyboard })?.status, .complete)
+        XCTAssertEqual(completedStages.first(where: { $0.stage == .sound })?.status, .complete)
+        XCTAssertEqual(completedStages.first(where: { $0.stage == .qa })?.status, .complete)
+        XCTAssertEqual(completedStages.first(where: { $0.stage == .review })?.status, .complete)
+
+        // Adding an open revision note marks Review stage as stale
+        _ = try RevisionLedgerStore.addNote(in: projectDir, version: "v1", time: 0.5, fps: 30, text: "Adjust timing")
+        let staleStages = ProjectStageReader.readStages(in: projectDir, invokeEditorPy: false)
+        XCTAssertEqual(staleStages.first(where: { $0.stage == .review })?.status, .stale)
+
+        // Also verify live `editor.py project status --json` integration when python3 & toolkit exist
+        let runtime = LocalMacVideoEditingRuntime.shared
+        if runtime.resolve(.python3).isAvailable && runtime.resolve(.toolkit).isAvailable {
+            let pyStages = ProjectStageReader.readStages(in: projectDir, invokeEditorPy: true, runtime: runtime)
+            XCTAssertEqual(pyStages.count, 6)
+        }
+    }
+
+    // MARK: - 9. 4-Layer QA Report Schema (`timeWindow.start` & `layer.reason`) & Word Transcript Drag Hit-Testing
+
+    func testQAReportParserExtractsVideoQATimeWindowAndLayerReasons() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchQAParse-\(UUID().uuidString)", isDirectory: true)
+        let qaDir = tmp.appendingPathComponent("qa/v1", isDirectory: true)
+        let inspectDir = qaDir.appendingPathComponent("inspect", isDirectory: true)
+        try FileManager.default.createDirectory(at: inspectDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let reportURL = qaDir.appendingPathComponent("qa-report.json")
+        let sampleJSON = """
+        {
+          "verdict": "PASS_WITH_WARNINGS",
+          "layers": {
+            "technical": { "status": "pass", "stats": { "integratedLufs": -14.2, "truePeak": -1.4 }, "issues": [] },
+            "transcript": { "status": "warn", "issues": [] },
+            "semantic": { "status": "skipped", "reason": "GEMINI_API_KEY not set", "issues": [] },
+            "frames": { "status": "skipped", "reason": "TYPESAFE_API_KEY not set", "issues": [] }
+          },
+          "issues": [
+            {
+              "id": "L2-seam-1",
+              "source": "transcript",
+              "severity": "MEDIUM",
+              "timeWindow": { "start": 12.45, "end": 12.90 },
+              "message": "Possible clipped consonant at seam"
+            }
+          ]
+        }
+        """
+        try sampleJSON.write(to: reportURL, atomically: true, encoding: .utf8)
+
+        let parsed = try XCTUnwrap(StudioReviewArtifactsLoader.loadQAReport(at: reportURL.path, version: "v1"))
+        XCTAssertEqual(parsed.verdict, "PASS_WITH_WARNINGS")
+        XCTAssertEqual(parsed.issues.count, 1)
+        XCTAssertEqual(parsed.issues[0].timeSeconds ?? -1, 12.45, accuracy: 0.001)
+        XCTAssertEqual(parsed.issues[0].message, "Possible clipped consonant at seam")
+        XCTAssertEqual(parsed.layers.count, 4)
+        let sem = parsed.layers.first(where: { $0.id == "semantic" })
+        XCTAssertEqual(sem?.metrics.first, "GEMINI_API_KEY not set")
+    }
+
+    func testWordTranscriptDragHitTesterSelectsExpectedWordSpan() {
+        let frames: [Int: CGRect] = [
+            0: CGRect(x: 0, y: 0, width: 40, height: 20),
+            1: CGRect(x: 44, y: 0, width: 50, height: 20),
+            2: CGRect(x: 98, y: 0, width: 45, height: 20),
+            3: CGRect(x: 0, y: 25, width: 60, height: 20)
+        ]
+        XCTAssertEqual(WordTranscriptHitTester.wordIndex(at: CGPoint(x: 10, y: 10), frames: frames), 0)
+        XCTAssertEqual(WordTranscriptHitTester.wordIndex(at: CGPoint(x: 110, y: 10), frames: frames), 2)
+        XCTAssertEqual(WordTranscriptHitTester.wordIndex(at: CGPoint(x: 20, y: 35), frames: frames), 3)
+        // Gap between word 0 and word 1 still resolves cleanly
+        XCTAssertNotNil(WordTranscriptHitTester.wordIndex(at: CGPoint(x: 42, y: 10), frames: frames))
+    }
+
+    @MainActor
+    func testStreamingSkillEditCancellationLeavesRawTakeUntouched() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchCancelSkill-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let takeURL = tmp.appendingPathComponent("CancelTake.mp4")
+        try await writeSyntheticMP4(to: takeURL, width: 640, height: 360, durationSeconds: 2.0)
+        let rawStampBefore = try TakeMediaStamp.from(url: takeURL, requireMP4: true)
+
+        let slowScript = tmp.appendingPathComponent("slow-agent.sh")
+        try "#!/bin/sh\necho starting\nsleep 10\n".write(to: slowScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowScript.path)
+
+        let history = HistoryStore(rootDirectory: tmp.appendingPathComponent("History", isDirectory: true))
+        let controller = HyperFramesEditController(
+            bundle: RecordedTakeBundle(primaryVideoURL: takeURL),
+            historyStore: history
+        )
+        controller.startSkillEdit(enableBridgeAndSelect: false, localAgentCommandOverride: [slowScript.path])
+        try? await Task.sleep(for: .milliseconds(250))
+        controller.cancelCurrentJob()
+
+        if case .cancelled = controller.jobState {
+            // Expected
+        } else {
+            XCTFail("Expected cancelled job state, got \(controller.jobState)")
+        }
+        XCTAssertEqual(try TakeMediaStamp.from(url: takeURL, requireMP4: true), rawStampBefore)
     }
 }

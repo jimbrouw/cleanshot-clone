@@ -963,7 +963,7 @@ public final class HyperFramesEditController: ObservableObject {
         let rendersDir = CatchEditEngine.rendersDirURL(in: projectDir)
         let files = ((try? FileManager.default.contentsOfDirectory(at: rendersDir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.pathExtension.lowercased() == "mp4" }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         let knownPaths = Set(historyStore.editedVersions(forSourceTakePath: bundle.primaryVideoURL.path).map(\.renderedMP4Path))
         guard let newest = files.last(where: { !knownPaths.contains($0.standardizedFileURL.path) }) else {
             return nil

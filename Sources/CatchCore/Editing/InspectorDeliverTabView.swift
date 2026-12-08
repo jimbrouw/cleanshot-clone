@@ -106,11 +106,11 @@ struct InspectorDeliverTabView: View {
                 .disabled(controller.sourceWords.isEmpty && model.captions.isEmpty)
 
                 Button("Export Remapped .VTT") {
-                    controller.exportRemappedSubtitles(format: "vtt")
+                    controller.exportRemappedSubtitles(format: "vtt", fallbackCues: model.captions)
                 }
                 .controlSize(.small)
                 .buttonStyle(.bordered)
-                .disabled(controller.sourceWords.isEmpty)
+                .disabled(controller.sourceWords.isEmpty && model.captions.isEmpty)
 
                 if let copy = model.editedCopy {
                     Button("Review Trimmed Copy") {
