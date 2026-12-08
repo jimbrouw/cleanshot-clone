@@ -14,6 +14,7 @@ struct InspectorCreateTabView: View {
     @State private var cropPreviews: VisualCropPreviewPair?
     @State private var loadingCropPreviews = false
     @State private var isRefDropTargeted = false
+    @State private var showingCutBriefEditor = false
 
     var body: some View {
         ScrollView {
@@ -21,6 +22,14 @@ struct InspectorCreateTabView: View {
                 stageProgressStepper
                 runtimeCompactBanner
                 creativeLaneSelector
+                cutBriefCardSection
+                ProjectMemoryNotesDisclosureView(
+                    memory: controller.projectMemory,
+                    onSaveBrief: { controller.saveProjectBrief($0) },
+                    onAddNote: { controller.addProjectNote($0) },
+                    onAddLink: { url, title in controller.addProjectReferenceLink(url: url, title: title) },
+                    onRemoveLink: { controller.removeProjectReferenceLink(url: $0) }
+                )
                 referenceReelCard
                 BrandKitVisualPickerView(
                     brandKits: controller.brandKits,
@@ -227,6 +236,83 @@ struct InspectorCreateTabView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
+            }
+        }
+    }
+
+    // MARK: - Cut Brief Card (Milestone B)
+
+    private var cutBriefCardSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let brief = controller.projectMemory.cutBrief, !showingCutBriefEditor {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Label("Cut Brief Active", systemImage: "checkmark.circle.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.green)
+                            Text("\(brief.platform.displayName) · \(brief.targetClipCount) clips · \(Int(brief.minDuration))–\(Int(brief.maxDuration))s · \(brief.tone.displayName)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if !brief.mustInclude.isEmpty {
+                            Text("Include: \(brief.mustInclude.joined(separator: ", "))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if !brief.exclude.isEmpty {
+                            Text("Exclude: \(brief.exclude.joined(separator: ", "))")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Button("Edit") {
+                        showingCutBriefEditor = true
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.green.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.green.opacity(0.28), lineWidth: 1))
+                )
+            } else if controller.projectMemory.cutBriefSkipped == true && !showingCutBriefEditor {
+                HStack {
+                    Label("Cut Brief Skipped", systemImage: "forward.circle")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Set Brief…") {
+                        showingCutBriefEditor = true
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                }
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.09), lineWidth: 1))
+                )
+            } else {
+                CutBriefFormView(
+                    suggestedBrief: controller.suggestedCutBriefForWorkspace(),
+                    topicOptions: controller.topTranscriptTopicOptions(),
+                    primaryActionTitle: "Save Cut Brief",
+                    showSkipButton: true,
+                    onSave: { brief in
+                        controller.saveCutBrief(brief)
+                        showingCutBriefEditor = false
+                    },
+                    onSkip: {
+                        controller.skipCutBrief()
+                        showingCutBriefEditor = false
+                    }
+                )
             }
         }
     }

@@ -301,6 +301,7 @@ TOOLS = [
         "max_duration": {"type": "number"},
         "padding_ms": {"type": "number"},
         "search_window_ms": {"type": "number"},
+        "skip_brief": {"type": "boolean"},
     }, []),
     ("update_clip_plan", "Approve, reject, reorder, assign a Brand Kit, or adjust clip in/out bounds, title, hook text, crop mode, and aspect ratios in clips-plan.json.", {
         "take_path": {"type": "string"},

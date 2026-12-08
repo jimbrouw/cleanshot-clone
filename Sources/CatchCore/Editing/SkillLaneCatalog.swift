@@ -59,6 +59,7 @@ public struct SkillEditPromptContext: Sendable {
     public let openRevisionNotes: [RevisionLedgerNote]
     public let isRevisionRound: Bool
     public let revisionFrameGrabPaths: [String: String] // noteID -> PNG path
+    public let projectMemory: ProjectMemory?
     public let mcpScriptPath: String?
     public let mcpSocketPath: String
 
@@ -75,6 +76,7 @@ public struct SkillEditPromptContext: Sendable {
         openRevisionNotes: [RevisionLedgerNote] = [],
         isRevisionRound: Bool = false,
         revisionFrameGrabPaths: [String: String] = [:],
+        projectMemory: ProjectMemory? = nil,
         mcpScriptPath: String? = nil,
         mcpSocketPath: String = "/tmp/catch-studio-\(getuid())/bridge.sock"
     ) {
@@ -90,6 +92,7 @@ public struct SkillEditPromptContext: Sendable {
         self.openRevisionNotes = openRevisionNotes
         self.isRevisionRound = isRevisionRound
         self.revisionFrameGrabPaths = revisionFrameGrabPaths
+        self.projectMemory = projectMemory
         self.mcpScriptPath = mcpScriptPath ?? Self.resolveDefaultMCPScriptPath(toolkitRoot: toolkitRoot)
         self.mcpSocketPath = mcpSocketPath
     }
@@ -342,6 +345,51 @@ public enum SkillLaneCatalog {
             lines.append("")
             lines.append("## Director / Edit Notes")
             lines.append(trimmedNotes)
+        }
+
+        if let memory = context.projectMemory {
+            let hasBrief = !(memory.brief?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            let hasMemoryContent = hasBrief || memory.cutBrief != nil || !memory.notes.isEmpty || !memory.referenceLinks.isEmpty || !memory.decisions.isEmpty
+            if hasMemoryContent {
+                lines.append("")
+                lines.append("## Project Memory, Cut Brief & Decisions (`project-memory.json`)")
+                if let brief = memory.brief?.trimmingCharacters(in: .whitespacesAndNewlines), !brief.isEmpty {
+                    let excerpt = brief.count > 2000 ? String(brief.prefix(2000)) + "…" : brief
+                    lines.append("- Project Brief: \(excerpt)")
+                }
+                if let cb = memory.cutBrief {
+                    lines.append("- Active Cut Brief (hash `\(cb.hash.prefix(12))`): platform=`\(cb.platform.rawValue)`, targetClips=\(cb.targetClipCount), duration=\(Int(cb.minDuration))–\(Int(cb.maxDuration))s, tone=`\(cb.tone.rawValue)`")
+                    if !cb.mustInclude.isEmpty {
+                        lines.append("  - Must Include: \(cb.mustInclude.joined(separator: ", "))")
+                    }
+                    if !cb.exclude.isEmpty {
+                        lines.append("  - Exclude: \(cb.exclude.joined(separator: ", "))")
+                    }
+                    if let cta = cb.callToAction, !cta.isEmpty {
+                        lines.append("  - Call to Action: \(cta)")
+                    }
+                }
+                if !memory.notes.isEmpty {
+                    lines.append("- Project Notes:")
+                    for note in memory.notes.suffix(8) {
+                        lines.append("  - [\(note.source.rawValue)] \(note.text)")
+                    }
+                }
+                if !memory.referenceLinks.isEmpty {
+                    lines.append("- Reference Links (stored context):")
+                    for link in memory.referenceLinks.prefix(8) {
+                        let label = link.title.map { "\($0): \(link.url)" } ?? link.url
+                        lines.append("  - \(label)")
+                    }
+                }
+                if !memory.decisions.isEmpty {
+                    lines.append("- Recent Clip Decisions:")
+                    for dec in memory.decisions.suffix(10) {
+                        let clipPrefix = dec.clipID.map { "[\($0)] " } ?? ""
+                        lines.append("  - \(clipPrefix)(\(dec.kind.rawValue)) \(dec.summary)")
+                    }
+                }
+            }
         }
 
         if !context.openRevisionNotes.isEmpty {

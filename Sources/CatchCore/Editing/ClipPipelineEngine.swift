@@ -5,6 +5,7 @@ public enum ClipPipelineError: LocalizedError, Equatable {
     case planNotFound(String)
     case noApprovedClips(String)
     case missingTranscript(String)
+    case missingCutBrief([CutBriefQuestion])
     case invalidArguments(String)
     case commandFailed(String)
 
@@ -13,6 +14,8 @@ public enum ClipPipelineError: LocalizedError, Equatable {
         case .planNotFound(let msg): return msg
         case .noApprovedClips(let msg): return msg
         case .missingTranscript(let msg): return msg
+        case .missingCutBrief(let questions):
+            return "Cut Brief required before scoring (\(questions.count) open question\(questions.count == 1 ? "" : "s")). Save a Cut Brief or pass skipBrief: true."
         case .invalidArguments(let msg): return msg
         case .commandFailed(let msg): return msg
         }
@@ -92,19 +95,13 @@ public final class ClipPipelineEngine: @unchecked Sendable {
 
     public func scoreMoments(
         projectDir: URL,
-        targetCount: Int = 6,
-        minDuration: Double = 20.0,
-        maxDuration: Double = 65.0,
+        targetCount: Int? = nil,
+        minDuration: Double? = nil,
+        maxDuration: Double? = nil,
         paddingMs: Double = 120.0,
-        searchWindowMs: Double = 200.0
+        searchWindowMs: Double = 200.0,
+        skipBrief: Bool = false
     ) throws -> EpisodeClipPlan {
-        guard targetCount >= 1, targetCount <= 20 else {
-            throw ClipPipelineError.invalidArguments("target_count must be between 1 and 20.")
-        }
-        guard minDuration >= 3.0, maxDuration > minDuration else {
-            throw ClipPipelineError.invalidArguments("max_duration must exceed min_duration (>= 3.0s).")
-        }
-
         let state = try editEngine.loadState(in: projectDir)
         let sourceTranscriptURL = CatchEditEngine.sourceTranscriptURL(in: projectDir)
         let transcript: CatchTranscriptDocument
@@ -119,6 +116,33 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             throw ClipPipelineError.missingTranscript("Transcript contains no timed words to score.")
         }
 
+        let memory = ProjectMemoryStore.load(in: projectDir)
+        let activeBrief: CutBrief? = skipBrief ? nil : memory.cutBrief
+
+        if activeBrief == nil && !skipBrief {
+            let existingPlan = try? loadClipPlan(in: projectDir)
+            let kitSlug = existingPlan?.brandKitID ?? state.brandKitID
+            let brandKit = kitSlug.flatMap { brandKitStore.loadKit(idOrSlug: $0) }
+            let questions = CutBriefQuestionGenerator.questions(
+                memory: memory,
+                transcript: transcript,
+                brandKit: brandKit,
+                sourceDuration: state.sourceDuration
+            )
+            throw ClipPipelineError.missingCutBrief(questions)
+        }
+
+        let resolvedTargetCount = targetCount ?? activeBrief?.targetClipCount ?? 6
+        let resolvedMinDuration = minDuration ?? activeBrief?.minDuration ?? 20.0
+        let resolvedMaxDuration = maxDuration ?? activeBrief?.maxDuration ?? 65.0
+
+        guard resolvedTargetCount >= 1, resolvedTargetCount <= 20 else {
+            throw ClipPipelineError.invalidArguments("target_count must be between 1 and 20.")
+        }
+        guard resolvedMinDuration >= 3.0, resolvedMaxDuration > resolvedMinDuration else {
+            throw ClipPipelineError.invalidArguments("max_duration must exceed min_duration (>= 3.0s).")
+        }
+
         let audioSourcePath = state.streams.mic ?? state.streams.screen ?? state.streams.camera ?? state.streams.primary
         let sourceURL = URL(fileURLWithPath: audioSourcePath)
         let energyProfile = computeAudioEnergyProfile(for: sourceURL, duration: state.sourceDuration)
@@ -126,19 +150,19 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         let sentences = Self.segmentIntoSentences(words: transcript.words)
         var rawCandidates = Self.evaluateCandidateWindows(
             sentences: sentences,
-            minDuration: minDuration,
-            maxDuration: maxDuration,
+            minDuration: resolvedMinDuration,
+            maxDuration: resolvedMaxDuration,
             energyProfile: energyProfile
         )
 
         // If the episode itself is shorter than minDuration (or spoken segments are slightly shorter),
         // gracefully fall back so short episodes / smoke tests still yield ranked candidates.
         if rawCandidates.isEmpty {
-            let relaxedMin = max(4.0, min(minDuration * 0.5, state.sourceDuration * 0.25))
+            let relaxedMin = max(4.0, min(resolvedMinDuration * 0.5, state.sourceDuration * 0.25))
             rawCandidates = Self.evaluateCandidateWindows(
                 sentences: sentences,
                 minDuration: relaxedMin,
-                maxDuration: maxDuration,
+                maxDuration: resolvedMaxDuration,
                 energyProfile: energyProfile
             )
         }
@@ -152,6 +176,26 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                 hook: Self.extractHookHeadline(from: text),
                 title: Self.extractTitle(from: text, index: 1)
             )]
+        }
+
+        // Brief-aware post-scoring adjustment (skipped entirely when skipBrief == true so output matches Step 1 byte-for-byte)
+        var excludedByBriefCount: Int? = nil
+        if let brief = activeBrief {
+            let wrapped = rawCandidates.map {
+                ScoredMomentCandidate(
+                    start: $0.start,
+                    end: $0.end,
+                    score: $0.score,
+                    reasons: $0.reasons,
+                    hook: $0.hook,
+                    title: $0.title
+                )
+            }
+            let adjusted = CutBriefScoring.adjust(candidates: wrapped, brief: brief, words: transcript.words)
+            excludedByBriefCount = adjusted.excludedCount
+            rawCandidates = adjusted.candidates.map {
+                (start: $0.start, end: $0.end, score: $0.score, reasons: $0.reasons, hook: $0.hook, title: $0.title)
+            }
         }
 
         // Greedy non-overlapping selection ranked by score
@@ -170,7 +214,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             }
             if !overlaps {
                 picked.append(candidate)
-                if picked.count >= targetCount { break }
+                if picked.count >= resolvedTargetCount { break }
             }
         }
 
@@ -212,9 +256,25 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             sourceFPS: state.fps,
             defaultPaddingMs: paddingMs,
             silenceSnapWindowMs: searchWindowMs,
-            clips: clips
+            clips: clips,
+            cutBriefHash: activeBrief?.hash,
+            excludedByBriefCount: excludedByBriefCount
         )
         try saveClipPlan(plan, in: projectDir)
+
+        if let brief = activeBrief {
+            let excludedNote = (excludedByBriefCount ?? 0) > 0 ? ", \(excludedByBriefCount!) excluded" : ""
+            _ = try? ProjectMemoryStore.appendDecision(
+                clipID: nil,
+                kind: .rescored,
+                summary: "Scored \(clips.count) clip(s) using Cut Brief (\(brief.platform.rawValue), \(brief.tone.rawValue)\(excludedNote)).",
+                source: .user,
+                in: projectDir
+            )
+        } else if skipBrief && memory.cutBrief == nil {
+            _ = try? ProjectMemoryStore.markCutBriefSkipped(in: projectDir)
+        }
+
         return plan
     }
 
@@ -342,11 +402,13 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         brandKitID: String? = nil,
         patches: [ClipPatch] = [],
         reorderIDs: [String]? = nil,
-        approveAll: Bool? = nil
+        approveAll: Bool? = nil,
+        decisionSource: ProjectNoteSource = .user
     ) throws -> EpisodeClipPlan {
         var plan = try loadClipPlan(in: projectDir)
         let state = try editEngine.loadState(in: projectDir)
         let audioSourceURL = URL(fileURLWithPath: state.streams.mic ?? state.streams.screen ?? state.streams.camera ?? state.streams.primary)
+        var pendingDecisions: [(clipID: String?, kind: ProjectDecisionKind, summary: String)] = []
 
         if let brandKitID {
             let trimmed = brandKitID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -356,6 +418,11 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             for idx in plan.clips.indices {
                 plan.clips[idx].approved = approveAll
             }
+            pendingDecisions.append((
+                clipID: nil,
+                kind: approveAll ? .approved : .rejected,
+                summary: approveAll ? "Approved all \(plan.clips.count) clips." : "Rejected all \(plan.clips.count) clips."
+            ))
         }
 
         for patch in patches {
@@ -363,6 +430,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                 throw ClipPipelineError.invalidArguments("Clip ID '\(patch.id)' not found in clips-plan.json.")
             }
             var clip = plan.clips[idx]
+            let prevApproved = clip.approved
             if let title = patch.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 clip.title = title
             }
@@ -371,6 +439,13 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             }
             if let approved = patch.approved {
                 clip.approved = approved
+                if approved != prevApproved {
+                    pendingDecisions.append((
+                        clipID: clip.id,
+                        kind: approved ? .approved : .rejected,
+                        summary: approved ? "Approved \(clip.id) (\(clip.title))." : "Rejected \(clip.id) (\(clip.title))."
+                    ))
+                }
             }
             if let crop = patch.cropMode {
                 guard CatchFramingConfig.validCropModes.contains(crop) else {
@@ -404,6 +479,11 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                 clip.snappedEnd = snapped.snappedEnd
                 clip.tightBoundaryWarning = snapped.tightBoundaryWarning
                 clip.tightBoundaryNote = snapped.note
+                pendingDecisions.append((
+                    clipID: clip.id,
+                    kind: .bounds,
+                    summary: String(format: "Adjusted %@ bounds to %.2fs–%.2fs (snapped %.2fs–%.2fs).", clip.id, clip.rawStart, clip.rawEnd, clip.snappedStart, clip.snappedEnd)
+                ))
             }
             plan.clips[idx] = clip
         }
@@ -418,9 +498,23 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             }
             ordered.append(contentsOf: remaining)
             plan.clips = ordered
+            pendingDecisions.append((
+                clipID: nil,
+                kind: .reorder,
+                summary: "Reordered clips: \(ordered.map(\.id).joined(separator: ", "))."
+            ))
         }
 
         try saveClipPlan(plan, in: projectDir)
+        for dec in pendingDecisions {
+            _ = try? ProjectMemoryStore.appendDecision(
+                clipID: dec.clipID,
+                kind: dec.kind,
+                summary: dec.summary,
+                source: decisionSource,
+                in: projectDir
+            )
+        }
         return plan
     }
 
@@ -1075,17 +1169,17 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         return candidates
     }
 
-    private static func hasPrefixPhrase(_ lower: String, _ prefixes: [String]) -> Bool {
+    internal static func hasPrefixPhrase(_ lower: String, _ prefixes: [String]) -> Bool {
         prefixes.contains { lower.hasPrefix($0) }
     }
 
-    private static func containsNumberOrStat(_ lower: String) -> Bool {
+    internal static func containsNumberOrStat(_ lower: String) -> Bool {
         if lower.rangeOfCharacter(from: .decimalDigits) != nil { return true }
         let markers = ["three", "five", "ten", "hundred", "thousand", "million", "percent", "double", "half", "first", "second"]
         return markers.contains { lower.contains($0) }
     }
 
-    private static func containsContrarianOrStoryTrigger(_ lower: String) -> Bool {
+    internal static func containsContrarianOrStoryTrigger(_ lower: String) -> Bool {
         let triggers = [
             "most people", "the truth", "nobody", "stop ", "never ", "actually",
             "secret", "mistake", "biggest", "here's", "imagine", "turns out", "the reason", "story"

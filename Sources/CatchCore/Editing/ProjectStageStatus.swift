@@ -210,6 +210,8 @@ public enum ProjectStageReader {
         let hasReview = fm.fileExists(atPath: CatchEditEngine.reviewDirURL(in: projectDir).appendingPathComponent("index.html").path)
             || (state?.versions.contains(where: { $0.review_url != nil }) ?? false)
         let openNotes = RevisionLedgerStore.load(in: projectDir).notes.filter { $0.status == .open }.count
+        let projectMemory = ProjectMemoryStore.load(in: projectDir)
+        let hasCutBriefOrSkipped = projectMemory.hasCutBriefOrSkipped
 
         func resolved(for stage: StudioPipelineStageID) -> StudioStageSnapshot {
             let pyInfo = editorStagesByKey[stage.editorPyKey]
@@ -225,9 +227,13 @@ public enum ProjectStageReader {
 
             switch stage {
             case .ingest:
-                if state != nil || hasSourceTranscript {
-                    let detail = hasSourceTranscript ? "Probed & transcribed" : "Project initialized"
+                if (state != nil || hasSourceTranscript) && hasCutBriefOrSkipped {
+                    let briefLabel = projectMemory.cutBrief != nil ? "Brief ready" : "Brief skipped"
+                    let detail = hasSourceTranscript ? "\(briefLabel) · transcribed" : "\(briefLabel) · initialized"
                     return StudioStageSnapshot(stage: stage, status: .complete, detail: detail)
+                }
+                if state != nil || hasSourceTranscript {
+                    return StudioStageSnapshot(stage: stage, status: .pending, detail: "Awaiting Cut Brief")
                 }
                 return StudioStageSnapshot(stage: stage, status: .pending, detail: "Awaiting intake")
 

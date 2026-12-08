@@ -36,6 +36,13 @@ public final class PodcastClipsSheetModel: ObservableObject {
     @Published public var errorMessage: String?
     @Published public var lastExportBundle: ClipDeliverablesBundle?
 
+    // Project Memory & Cut Brief state (Milestone B)
+    @Published public var projectMemory: ProjectMemory = ProjectMemory()
+    @Published public var showingCutBriefForm: Bool = false
+    @Published public var cutBriefQuestions: [CutBriefQuestion] = []
+    @Published public var suggestedCutBrief: CutBrief = CutBrief()
+    @Published public var cutBriefTopicOptions: [String] = []
+
     // Quick New Brand Kit sheet state
     @Published public var showingNewKitEditor: Bool = false
     @Published public var pendingFolderScan: BrandFolderScanResult?
@@ -223,6 +230,74 @@ public final class PodcastClipsSheetModel: ObservableObject {
         if let summary = try? pipeline.loadRenderSummary(in: projectDir) {
             renderSummary = summary
         }
+        reloadProjectMemory()
+    }
+
+    public func reloadProjectMemory() {
+        projectMemory = ProjectMemoryStore.load(in: projectDir)
+        if let cb = projectMemory.cutBrief {
+            targetClipCount = cb.targetClipCount
+            minDurationSeconds = cb.minDuration
+            maxDurationSeconds = cb.maxDuration
+        }
+    }
+
+    public func saveProjectBrief(_ brief: String) {
+        do {
+            projectMemory = try ProjectMemoryStore.setBrief(brief, in: projectDir)
+            statusText = "Saved project brief."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func addProjectNote(_ text: String) {
+        do {
+            projectMemory = try ProjectMemoryStore.appendNote(text: text, source: .user, in: projectDir)
+            statusText = "Added project note."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func addProjectReferenceLink(url: String, title: String?) {
+        do {
+            projectMemory = try ProjectMemoryStore.addReferenceLink(url: url, title: title, in: projectDir)
+            statusText = "Saved reference link."
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func removeProjectReferenceLink(url: String) {
+        do {
+            projectMemory = try ProjectMemoryStore.removeReferenceLink(url: url, in: projectDir)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func saveCutBriefAndScore(_ brief: CutBrief) {
+        do {
+            projectMemory = try ProjectMemoryStore.setCutBrief(brief, in: projectDir)
+            targetClipCount = brief.targetClipCount
+            minDurationSeconds = brief.minDuration
+            maxDurationSeconds = brief.maxDuration
+            showingCutBriefForm = false
+            cutBriefQuestions = []
+            scoreMoments(skipBrief: false)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func skipCutBriefAndScore() {
+        showingCutBriefForm = false
+        cutBriefQuestions = []
+        scoreMoments(skipBrief: true)
     }
 
     public func previewSelectedBrandKit() {
@@ -330,8 +405,40 @@ public final class PodcastClipsSheetModel: ObservableObject {
         }
     }
 
-    public func scoreMoments() {
+    public func scoreMoments(skipBrief: Bool? = nil) {
         guard !isBusy else { return }
+
+        // Interactive Cut Brief check when skipBrief is not explicitly forced
+        if skipBrief == nil {
+            let mem = ProjectMemoryStore.load(in: projectDir)
+            projectMemory = mem
+            if mem.cutBrief == nil {
+                let state = try? editEngine.loadState(in: projectDir)
+                let transcript = try? editEngine.loadTranscript(at: CatchEditEngine.sourceTranscriptURL(in: projectDir))
+                let sourceDur = state?.sourceDuration ?? (transcript?.words.last?.end ?? 0)
+                let questions = CutBriefQuestionGenerator.questions(
+                    memory: mem,
+                    transcript: transcript,
+                    brandKit: selectedBrandKit,
+                    sourceDuration: sourceDur
+                )
+                if !questions.isEmpty {
+                    cutBriefQuestions = questions
+                    suggestedCutBrief = CutBriefQuestionGenerator.suggestedCutBrief(
+                        memory: mem,
+                        transcript: transcript,
+                        brandKit: selectedBrandKit,
+                        sourceDuration: sourceDur
+                    )
+                    cutBriefTopicOptions = CutBriefQuestionGenerator.extractTopNGrams(from: transcript?.words ?? [], limit: 8)
+                    showingCutBriefForm = true
+                    statusText = "Review pre-filled Cut Brief defaults, then click Save & Score (or Skip)."
+                    return
+                }
+            }
+        }
+
+        let effectiveSkipBrief = skipBrief ?? false
         isBusy = true
         progressValue = 0.2
         errorMessage = nil
@@ -340,9 +447,9 @@ public final class PodcastClipsSheetModel: ObservableObject {
         let engine = self.editEngine
         let pipe = self.pipeline
         let takeURL = self.primaryVideoURL
-        let count = self.targetClipCount
-        let minDur = self.minDurationSeconds
-        let maxDur = self.maxDurationSeconds
+        let count: Int? = effectiveSkipBrief ? self.targetClipCount : nil
+        let minDur: Double? = effectiveSkipBrief ? self.minDurationSeconds : nil
+        let maxDur: Double? = effectiveSkipBrief ? self.maxDurationSeconds : nil
         let activeKit = self.selectedBrandKitSlug
 
         Task.detached(priority: .userInitiated) {
@@ -353,7 +460,8 @@ public final class PodcastClipsSheetModel: ObservableObject {
                     projectDir: dir,
                     targetCount: count,
                     minDuration: minDur,
-                    maxDuration: maxDur
+                    maxDuration: maxDur,
+                    skipBrief: effectiveSkipBrief
                 )
                 if !activeKit.isEmpty {
                     scored.brandKitID = activeKit
@@ -361,13 +469,22 @@ public final class PodcastClipsSheetModel: ObservableObject {
                 }
                 await MainActor.run {
                     self.plan = scored
+                    self.reloadProjectMemory()
                     self.cropPreviewCache.removeAll()
                     self.isBusy = false
                     self.progressValue = 1.0
-                    self.statusText = "Scored \(scored.clips.count) candidate clip(s). Click any clip to audition & pick crop."
+                    let excludedSuffix = (scored.excludedByBriefCount ?? 0) > 0 ? " (\(scored.excludedByBriefCount!) excluded by brief)" : ""
+                    self.statusText = "Scored \(scored.clips.count) candidate clip(s)\(excludedSuffix). Click any clip to audition & pick crop."
                     if let first = scored.clips.first {
                         self.selectAndAuditionClip(first, autoPlay: false)
                     }
+                }
+            } catch ClipPipelineError.missingCutBrief(let questions) {
+                await MainActor.run {
+                    self.isBusy = false
+                    self.cutBriefQuestions = questions
+                    self.showingCutBriefForm = true
+                    self.statusText = "Answer or skip the Cut Brief to continue scoring."
                 }
             } catch {
                 await MainActor.run {
@@ -529,7 +646,24 @@ public struct PodcastClipsSheetView: View {
             if model.showingNewKitEditor {
                 newKitInlineForm
             }
+            ProjectMemoryNotesDisclosureView(
+                memory: model.projectMemory,
+                onSaveBrief: { model.saveProjectBrief($0) },
+                onAddNote: { model.addProjectNote($0) },
+                onAddLink: { url, title in model.addProjectReferenceLink(url: url, title: title) },
+                onRemoveLink: { model.removeProjectReferenceLink(url: $0) }
+            )
             scorerControlsBar
+            if model.showingCutBriefForm {
+                CutBriefFormView(
+                    suggestedBrief: model.suggestedCutBrief,
+                    topicOptions: model.cutBriefTopicOptions,
+                    primaryActionTitle: "Save & Score",
+                    showSkipButton: true,
+                    onSave: { brief in model.saveCutBriefAndScore(brief) },
+                    onSkip: { model.skipCutBriefAndScore() }
+                )
+            }
 
             HSplitView {
                 // Left Pane: Scored Candidate Clips
@@ -734,6 +868,11 @@ public struct PodcastClipsSheetView: View {
                 Text("Scored Moment Candidates (\(model.plan?.clips.count ?? 0))")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                if let excluded = model.plan?.excludedByBriefCount, excluded > 0 {
+                    Text("· \(excluded) excluded by brief")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
                 if let plan = model.plan, !plan.clips.isEmpty {
                     Button("Approve All") { model.setAllApproved(true) }
@@ -809,6 +948,21 @@ public struct PodcastClipsSheetView: View {
                     .font(.caption)
                     .foregroundStyle(.primary)
                     .lineLimit(2)
+
+                let briefReasons = clip.reasons.filter { $0.hasPrefix("matches brief:") || $0.hasPrefix("matches tone:") }
+                if !briefReasons.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(briefReasons.prefix(3), id: \.self) { reason in
+                            Text(reason)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.14)))
+                                .lineLimit(1)
+                        }
+                    }
+                }
 
                 HStack(spacing: 6) {
                     Text("\(tcIn) → \(tcOut)")

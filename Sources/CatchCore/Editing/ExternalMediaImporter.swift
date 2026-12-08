@@ -67,6 +67,7 @@ public struct ExternalMediaImportResult: Sendable {
     public let projectDir: URL?
     public let attachedTranscriptWordCount: Int?
     public let attachedTranscriptSourcePath: String?
+    public let attachedBriefSourcePath: String?
 }
 
 public enum ExternalMediaImporter {
@@ -74,15 +75,18 @@ public enum ExternalMediaImporter {
     public static let supportedAudioExtensions: Set<String> = ["wav", "m4a"]
     public static let supportedExtensions: Set<String> = supportedVideoExtensions.union(supportedAudioExtensions)
     public static let supportedTranscriptExtensions: Set<String> = ["srt", "vtt", "txt", "json"]
+    public static let supportedBriefExtensions: Set<String> = ["txt", "md"]
 
     /// Registers an external video or audio file in place (never copying or mutating source media),
     /// writes a `<Name>.handoff.json` v2 sidecar, registers it in `HistoryStore`, and optionally
-    /// attaches an existing transcript (`.srt`, `.vtt`, `.txt`, or Whisper `.json`) into `<Name>.catch-edit/`.
+    /// attaches an existing transcript (`.srt`, `.vtt`, `.txt`, or Whisper `.json`) and/or project
+    /// brief (`.txt`, `.md`) into `<Name>.catch-edit/`.
     @discardableResult
     public static func importFile(
         at url: URL,
         title: String? = nil,
         transcriptPath: String? = nil,
+        briefPath: String? = nil,
         historyStore: HistoryStore = .shared,
         runtime: VideoEditingRuntime = LocalMacVideoEditingRuntime.shared,
         executor: EditCommandExecutor = ProcessEditCommandExecutor()
@@ -167,6 +171,7 @@ public enum ExternalMediaImporter {
         var projectDir: URL? = nil
         var attachedWordCount: Int? = nil
         var attachedTranscriptSource: String? = nil
+        var attachedBriefSource: String? = nil
 
         // Write initial handoff referencing the source file in place before optional project/transcript init
         var handoff = TakeHandoff(
@@ -250,6 +255,51 @@ public enum ExternalMediaImporter {
             attachedTranscriptSource = txURL.path
         }
 
+        // Optionally attach a project brief (.txt / .md) into <Name>.catch-edit/project-memory.json
+        if let rawBriefPath = briefPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawBriefPath.isEmpty {
+            let briefURL = try validateSafeFileURL(rawBriefPath)
+            let briefExt = briefURL.pathExtension.lowercased()
+            guard supportedBriefExtensions.contains(briefExt) else {
+                throw ExternalMediaImportError.invalidPath(
+                    "Unsupported brief format '.\(briefExt)'. Supported: .txt, .md."
+                )
+            }
+            guard fm.fileExists(atPath: briefURL.path) else {
+                throw ExternalMediaImportError.fileNotFound("Brief file not found: \(briefURL.lastPathComponent)")
+            }
+            let briefText = try String(contentsOf: briefURL, encoding: .utf8)
+            let dir: URL
+            if let existingDir = projectDir {
+                dir = existingDir
+            } else {
+                let engine = CatchEditEngine(runtime: runtime, executor: executor)
+                let (state, _) = try engine.initEditProject(
+                    takeURL: validatedURL,
+                    fps: probe.fps ?? 30.0,
+                    width: probe.width,
+                    height: probe.height,
+                    name: resolvedTitle
+                )
+                dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+                handoff.edit_project = TakeEditProjectLink(
+                    project_dir: dir.lastPathComponent,
+                    current_version: existingHandoff?.edit_project?.current_version,
+                    versions: existingHandoff?.edit_project?.versions ?? []
+                )
+                try TakeHandoffStore.write(handoff, for: validatedURL)
+            }
+            _ = try ProjectMemoryStore.setBrief(
+                briefText,
+                in: dir,
+                appendImportNote: true,
+                importNoteText: "Imported brief from \(briefURL.lastPathComponent).",
+                source: .import
+            )
+            projectDir = dir
+            attachedBriefSource = briefURL.path
+        }
+
         // Register in HistoryStore without copying bytes
         let historyItem = registerInHistory(
             url: validatedURL,
@@ -271,7 +321,8 @@ public enum ExternalMediaImporter {
             probe: probe,
             projectDir: projectDir,
             attachedTranscriptWordCount: attachedWordCount,
-            attachedTranscriptSourcePath: attachedTranscriptSource
+            attachedTranscriptSourcePath: attachedTranscriptSource,
+            attachedBriefSourcePath: attachedBriefSource
         )
     }
 

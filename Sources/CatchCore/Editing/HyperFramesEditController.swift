@@ -410,6 +410,7 @@ public final class HyperFramesEditController: ObservableObject {
     @Published public internal(set) var editorSummaryNotes: [StudioEditorSummaryNote] = []
     @Published public internal(set) var parsedQAReport: ParsedQAReport?
     @Published public internal(set) var brandKits: [BrandKit] = []
+    @Published public internal(set) var projectMemory: ProjectMemory = ProjectMemory()
 
     /// Invoked whenever a version switch or newly rendered version changes the playback URL.
     public var onSelectPlaybackURL: ((URL) -> Void)?

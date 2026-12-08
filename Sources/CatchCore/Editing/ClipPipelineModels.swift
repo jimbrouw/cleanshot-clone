@@ -65,6 +65,8 @@ public struct EpisodeClipPlan: Codable, Equatable, Sendable {
     public var defaultPaddingMs: Double
     public var silenceSnapWindowMs: Double
     public var clips: [ClipCandidate]
+    public var cutBriefHash: String?
+    public var excludedByBriefCount: Int?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -76,6 +78,8 @@ public struct EpisodeClipPlan: Codable, Equatable, Sendable {
         defaultPaddingMs: Double = 120.0,
         silenceSnapWindowMs: Double = 200.0,
         clips: [ClipCandidate] = [],
+        cutBriefHash: String? = nil,
+        excludedByBriefCount: Int? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -86,6 +90,8 @@ public struct EpisodeClipPlan: Codable, Equatable, Sendable {
         self.defaultPaddingMs = defaultPaddingMs
         self.silenceSnapWindowMs = silenceSnapWindowMs
         self.clips = clips
+        self.cutBriefHash = cutBriefHash
+        self.excludedByBriefCount = excludedByBriefCount
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }

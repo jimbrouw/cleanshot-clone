@@ -390,7 +390,7 @@ final class PodcastClipsPipelineTests: XCTestCase {
         try JSONEncoder().encode(doc).write(to: CatchEditEngine.sourceTranscriptURL(in: projectDir))
 
         let pipeline = ClipPipelineEngine(editEngine: engine)
-        let plan = try pipeline.scoreMoments(projectDir: projectDir, targetCount: 3, minDuration: 20.0, maxDuration: 65.0)
+        let plan = try pipeline.scoreMoments(projectDir: projectDir, targetCount: 3, minDuration: 20.0, maxDuration: 65.0, skipBrief: true)
 
         XCTAssertEqual(plan.clips.count, 3)
         XCTAssertTrue(FileManager.default.fileExists(atPath: ClipPipelineEngine.clipsPlanURL(in: projectDir).path))
@@ -777,14 +777,15 @@ final class PodcastClipsPipelineTests: XCTestCase {
                 "name": "list_brand_kits",
                 "arguments": [:]
             ]],
-            // score_episode_moments
+            // score_episode_moments (skip_brief: true for Step 1 regression path)
             ["jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": [
                 "name": "score_episode_moments",
                 "arguments": [
                     "take_path": episodeURL.path,
                     "target_count": 2,
                     "min_duration": 3.0,
-                    "max_duration": 10.0
+                    "max_duration": 10.0,
+                    "skip_brief": true
                 ]
             ]],
             // render_clip_batch without a Brand Kit -> must fail with missing_brand_kit safeguard

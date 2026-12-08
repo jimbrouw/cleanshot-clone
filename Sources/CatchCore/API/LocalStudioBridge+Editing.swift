@@ -137,6 +137,12 @@ extension LocalStudioBridge {
                 var errDict = payload.jsonDictionary()
                 errDict["error"] = payload.message
                 result = errDict
+            } catch ClipPipelineError.missingCutBrief(let questions) {
+                result = [
+                    "ok": false,
+                    "error": "missing_cut_brief",
+                    "questions": questions.map { $0.jsonDictionary() }
+                ]
             } catch {
                 result = ["error": error.localizedDescription]
             }
@@ -1070,11 +1076,12 @@ extension LocalStudioBridge {
 
     private func handleScoreEpisodeMoments(_ request: [String: Any]) throws -> [String: Any] {
         let projectDir = try resolveOrInitProjectDirectory(from: request)
-        let targetCount = (request["target_count"] as? Int) ?? 6
-        let minDuration = numericDouble(request["min_duration"]) ?? 20.0
-        let maxDuration = numericDouble(request["max_duration"]) ?? 65.0
+        let targetCount = request["target_count"] as? Int
+        let minDuration = numericDouble(request["min_duration"])
+        let maxDuration = numericDouble(request["max_duration"])
         let paddingMs = numericDouble(request["padding_ms"]) ?? 120.0
         let searchWindowMs = numericDouble(request["search_window_ms"]) ?? 200.0
+        let skipBrief = (request["skip_brief"] as? Bool) ?? false
 
         let plan = try clipPipelineEngine.scoreMoments(
             projectDir: projectDir,
@@ -1082,15 +1089,20 @@ extension LocalStudioBridge {
             minDuration: minDuration,
             maxDuration: maxDuration,
             paddingMs: paddingMs,
-            searchWindowMs: searchWindowMs
+            searchWindowMs: searchWindowMs,
+            skipBrief: skipBrief
         )
-        return [
+        var payload: [String: Any] = [
             "ok": true,
             "project_dir": projectDir.path,
             "clips_plan_path": ClipPipelineEngine.clipsPlanURL(in: projectDir).path,
             "clips_count": plan.clips.count,
             "plan": plan.jsonDictionary()
         ]
+        if let excluded = plan.excludedByBriefCount {
+            payload["excluded_by_brief_count"] = excluded
+        }
+        return payload
     }
 
     private func handleUpdateClipPlan(_ request: [String: Any]) throws -> [String: Any] {

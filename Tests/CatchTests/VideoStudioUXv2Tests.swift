@@ -412,8 +412,11 @@ final class VideoStudioUXv2Tests: XCTestCase {
         XCTAssertNotNil(updatedNote?.evidence.first?.afterImagePath)
 
         // 3. Verify 6-stage checkpoints & PodcastClips boundary (-2s) math
+        let stagesBeforeBrief = ProjectStageReader.readStages(in: controller.resolvedProjectDir)
+        XCTAssertEqual(stagesBeforeBrief.count, 6)
+        XCTAssertEqual(stagesBeforeBrief.first(where: { $0.stage == .ingest })?.status, .pending)
+        _ = try ProjectMemoryStore.markCutBriefSkipped(in: controller.resolvedProjectDir)
         let stages = ProjectStageReader.readStages(in: controller.resolvedProjectDir)
-        XCTAssertEqual(stages.count, 6)
         XCTAssertEqual(stages.first(where: { $0.stage == .ingest })?.status, .complete)
 
         let sampleClip = ClipCandidate(
@@ -510,11 +513,16 @@ final class VideoStudioUXv2Tests: XCTestCase {
         let (state, _) = try engine.initEditProject(takeURL: takeURL, lane: "branded-ad-edit")
         let projectDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
 
-        // Initially: ingest is complete, downstream stages are pending
+        // Initially: ingest stays pending until a Cut Brief is saved or explicitly skipped
         let initialStages = ProjectStageReader.readStages(in: projectDir, invokeEditorPy: false)
         XCTAssertEqual(initialStages.count, 6)
-        XCTAssertEqual(initialStages.first(where: { $0.stage == .ingest })?.status, .complete)
+        XCTAssertEqual(initialStages.first(where: { $0.stage == .ingest })?.status, .pending)
         XCTAssertEqual(initialStages.first(where: { $0.stage == .qa })?.status, .pending)
+
+        // Saving a Cut Brief marks Intake complete
+        _ = try ProjectMemoryStore.setCutBrief(CutBrief(), in: projectDir)
+        let afterBriefStages = ProjectStageReader.readStages(in: projectDir, invokeEditorPy: false)
+        XCTAssertEqual(afterBriefStages.first(where: { $0.stage == .ingest })?.status, .complete)
 
         // Add STYLE-GUIDE.md, storyboard callout, render v1.mp4, QA report, and review index.html
         try "# Style Guide".write(to: projectDir.appendingPathComponent("STYLE-GUIDE.md"), atomically: true, encoding: .utf8)

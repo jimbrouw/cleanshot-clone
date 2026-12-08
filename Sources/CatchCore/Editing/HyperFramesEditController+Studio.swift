@@ -106,8 +106,9 @@ public extension HyperFramesEditController {
             outputWords = sourceWords
         }
 
-        // Load bidirectional revision-ledger.json
+        // Load bidirectional revision-ledger.json & project-memory.json
         revisionLedger = RevisionLedgerStore.load(in: projectDir)
+        projectMemory = ProjectMemoryStore.load(in: projectDir)
 
         // Load Storyboard Beats + Editor's Summary Notes + QA Report + 6-stage checkpoints
         storyboardBeats = StudioReviewArtifactsLoader.loadBeats(in: projectDir, state: projectState)
@@ -163,9 +164,93 @@ public extension HyperFramesEditController {
             customInstructions: customInstructions,
             openRevisionNotes: openRevisionNotes,
             isRevisionRound: isRevisionRound,
-            revisionFrameGrabPaths: revisionFrameGrabPaths
+            revisionFrameGrabPaths: revisionFrameGrabPaths,
+            projectMemory: projectMemory
         )
         return SkillLaneCatalog.buildStructuredPrompt(context: ctx)
+    }
+
+    // MARK: - Project Memory & Cut Brief Helpers
+
+    func suggestedCutBriefForWorkspace() -> CutBrief {
+        let txDoc = sourceWords.isEmpty ? nil : CatchTranscriptDocument(
+            engine: "workspace",
+            language: "en",
+            sourceAudioPath: bundle.primaryVideoURL.path,
+            words: sourceWords
+        )
+        let dur = projectState?.sourceDuration ?? (sourceWords.last?.end ?? 0)
+        return CutBriefQuestionGenerator.suggestedCutBrief(
+            memory: projectMemory,
+            transcript: txDoc,
+            brandKit: activeBrandKit,
+            sourceDuration: dur
+        )
+    }
+
+    func topTranscriptTopicOptions() -> [String] {
+        CutBriefQuestionGenerator.extractTopNGrams(from: sourceWords, limit: 8)
+    }
+
+    func saveProjectBrief(_ brief: String) {
+        do {
+            projectMemory = try ProjectMemoryStore.setBrief(brief, in: resolvedProjectDir)
+            refreshStudioWorkspaceState()
+            appendLog("Saved project brief to project-memory.json.")
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
+    }
+
+    func addProjectNote(_ text: String, source: ProjectNoteSource = .user) {
+        do {
+            projectMemory = try ProjectMemoryStore.appendNote(text: text, source: source, in: resolvedProjectDir)
+            refreshStudioWorkspaceState()
+            appendLog("Added project note.")
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
+    }
+
+    func addProjectReferenceLink(url: String, title: String? = nil) {
+        do {
+            projectMemory = try ProjectMemoryStore.addReferenceLink(url: url, title: title, in: resolvedProjectDir)
+            refreshStudioWorkspaceState()
+            appendLog("Saved reference link: \(url)")
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
+    }
+
+    func removeProjectReferenceLink(url: String) {
+        do {
+            projectMemory = try ProjectMemoryStore.removeReferenceLink(url: url, in: resolvedProjectDir)
+            refreshStudioWorkspaceState()
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
+    }
+
+    func saveCutBrief(_ cutBrief: CutBrief) {
+        do {
+            projectMemory = try ProjectMemoryStore.setCutBrief(cutBrief, in: resolvedProjectDir)
+            refreshStudioWorkspaceState()
+            appendLog("Saved Cut Brief (\(cutBrief.platform.rawValue), \(cutBrief.targetClipCount) clips, \(cutBrief.tone.rawValue)).")
+            jobState = .completed("Cut Brief saved — Intake complete.")
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
+    }
+
+    func skipCutBrief() {
+        do {
+            projectMemory = try ProjectMemoryStore.markCutBriefSkipped(in: resolvedProjectDir)
+            refreshStudioWorkspaceState()
+            appendLog("Skipped Cut Brief — Intake marked complete.")
+            jobState = .completed("Cut Brief skipped.")
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
     }
 
     @discardableResult

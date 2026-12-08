@@ -132,7 +132,8 @@ final class PodcastClipsLiveSmokeTests: XCTestCase {
             projectDir: projectDir,
             targetCount: 2,
             minDuration: 18.0,
-            maxDuration: 30.0
+            maxDuration: 30.0,
+            skipBrief: true
         )
         XCTAssertEqual(scoredPlan.clips.count, 2, "Expected 2 scored non-overlapping clips from the 2 spoken halves")
         XCTAssertFalse(scoredPlan.clips[0].tightBoundaryWarning, "Clip 1 sits between clear silences")
