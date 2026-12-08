@@ -335,4 +335,267 @@ final class ProjectMemoryBriefXMLTests: XCTestCase {
         XCTAssertNil(decodedLegacy.cutBriefHash)
         XCTAssertNil(decodedLegacy.excludedByBriefCount)
     }
+
+    // MARK: - 5. XMEML Timebase & Exact Frame Math (23.976 / 25 / 29.97 / 60)
+
+    func testXMEMLTimebaseAndExactFrameCalculations() {
+        let tb23976 = XMEMLTimebase(fps: 23.976)
+        XCTAssertEqual(tb23976.timebase, 24)
+        XCTAssertTrue(tb23976.ntsc)
+        XCTAssertEqual(tb23976.frames(for: 100.0), 2398) // 100 * 24000/1001 = 2397.6024 -> 2398
+
+        let tb25 = XMEMLTimebase(fps: 25.0)
+        XCTAssertEqual(tb25.timebase, 25)
+        XCTAssertFalse(tb25.ntsc)
+        XCTAssertEqual(tb25.frames(for: 10.0), 250)
+        XCTAssertEqual(tb25.frames(for: 10.02), 251) // half-up: 250.5 -> 251
+
+        let tb2997 = XMEMLTimebase(fps: 29.97)
+        XCTAssertEqual(tb2997.timebase, 30)
+        XCTAssertTrue(tb2997.ntsc)
+        XCTAssertEqual(tb2997.frames(for: 100.0), 2997) // 100 * 30000/1001 = 2997.003 -> 2997
+
+        let tb60 = XMEMLTimebase(fps: 60.0)
+        XCTAssertEqual(tb60.timebase, 60)
+        XCTAssertFalse(tb60.ntsc)
+        XCTAssertEqual(tb60.frames(for: 12.5), 750)
+
+        // Integer 24.0 and 30.0 must remain non-NTSC
+        XCTAssertFalse(XMEMLTimebase(fps: 24.0).ntsc)
+        XCTAssertFalse(XMEMLTimebase(fps: 30.0).ntsc)
+    }
+
+    // MARK: - 6. XMEML Well-Formedness, Single File Decl, pathurl Spaces+é, Split Mic Links, Duration, Escaping & Rejected Exclusion
+
+    func testXMEMLExporterProducesValidPremiereResolveXMLWithLinksMarkersAndEscaping() throws {
+        let videoURL = URL(fileURLWithPath: "/tmp/Café Session/My Episode 1.mp4")
+        let micURL = URL(fileURLWithPath: "/tmp/Café Session/My Episode 1-mic.wav")
+
+        let videoSource = XMEMLMediaSource(
+            url: videoURL,
+            durationSeconds: 120.0,
+            width: 1920,
+            height: 1080,
+            fps: 29.97,
+            hasVideo: true,
+            hasAudio: true,
+            sampleRate: 48_000,
+            channels: 2
+        )
+        let audioSource = XMEMLMediaSource(
+            url: micURL,
+            durationSeconds: 120.0,
+            width: 1920,
+            height: 1080,
+            fps: 29.97,
+            hasVideo: false,
+            hasAudio: true,
+            sampleRate: 48_000,
+            channels: 2
+        )
+
+        let clip1 = ClipCandidate(
+            id: "clip-01",
+            title: "Q&A <Hook> \"Alpha\" '1'",
+            hookText: "Why <speed> & \"focus\" win",
+            rawStart: 10.0,
+            rawEnd: 20.0,
+            snappedStart: 10.0,
+            snappedEnd: 20.0,
+            tightBoundaryWarning: true,
+            score: 91.5,
+            reasons: ["Strong question hook", "matches brief: \"focus\""],
+            approved: true
+        )
+        let clip2Rejected = ClipCandidate(
+            id: "clip-02",
+            title: "Rejected Tangent",
+            hookText: "Should not appear",
+            rawStart: 30.0,
+            rawEnd: 45.0,
+            snappedStart: 30.0,
+            snappedEnd: 45.0,
+            score: 40.0,
+            approved: false
+        )
+        let clip3 = ClipCandidate(
+            id: "clip-03",
+            title: "Closing Story",
+            hookText: "Here is what happened next",
+            rawStart: 50.0,
+            rawEnd: 65.0,
+            snappedStart: 50.0,
+            snappedEnd: 65.0,
+            tightBoundaryWarning: false,
+            score: 84.0,
+            reasons: ["Clean sentence closure"],
+            approved: true
+        )
+
+        let plan = EpisodeClipPlan(
+            episodePath: videoURL.path,
+            sourceFPS: 29.97,
+            clips: [clip1, clip2Rejected, clip3]
+        )
+
+        let xml = try XMEMLExporter.export(
+            plan: plan,
+            videoSource: videoSource,
+            audioSource: audioSource,
+            layout: .both,
+            sequenceName: "Café Launch"
+        )
+
+        // 1. Parses cleanly with Foundation XMLDocument
+        let doc = try XMLDocument(xmlString: xml, options: [])
+        XCTAssertEqual(doc.rootElement()?.name, "xmeml")
+        XCTAssertEqual(doc.rootElement()?.attribute(forName: "version")?.stringValue, "4")
+
+        // 2. Rejected clip excluded
+        XCTAssertFalse(xml.contains("Rejected Tangent"))
+        XCTAssertTrue(xml.contains("Closing Story"))
+
+        // 3. Single full <file> declaration per unique file ID (both video and separate mic)
+        let fullFileDecls = try doc.nodes(forXPath: "//file[pathurl]")
+        XCTAssertEqual(fullFileDecls.count, 2, "Video and separate mic stream must each be declared fully exactly once")
+        let pathURLs = try doc.nodes(forXPath: "//file/pathurl").compactMap(\.stringValue)
+        XCTAssertTrue(pathURLs.contains { $0.hasPrefix("file://localhost/") && $0.contains("Caf%C3%A9%20Session/My%20Episode%201.mp4") })
+        XCTAssertTrue(pathURLs.contains { $0.hasPrefix("file://localhost/") && $0.contains("Caf%C3%A9%20Session/My%20Episode%201-mic.wav") })
+
+        // Subsequent file references must use empty <file id="..."/>
+        let refFiles = try doc.nodes(forXPath: "//file[not(pathurl)]")
+        XCTAssertGreaterThan(refFiles.count, 0)
+
+        // 4. Separate video + audio clip items linked via <link>
+        let linkNodes = try doc.nodes(forXPath: "//sequence[@id='sequence-selects']//clipitem/link")
+        XCTAssertGreaterThanOrEqual(linkNodes.count, 6)
+
+        // 5. String-out duration == sum of clip frame durations + 1-second gap (30 frames for 29.97/30)
+        let tb = XMEMLTimebase(fps: 29.97)
+        let c1Frames = tb.frames(for: 20.0) - tb.frames(for: 10.0)
+        let c3Frames = tb.frames(for: 65.0) - tb.frames(for: 50.0)
+        let expectedStringOutDuration = c1Frames + c3Frames + tb.timebase
+        let selectsDurationNode = try doc.nodes(forXPath: "//sequence[@id='sequence-selects']/duration").first
+        XCTAssertEqual(Int(selectsDurationNode?.stringValue ?? ""), expectedStringOutDuration)
+
+        // 6. Both layout puts 3 sequences (1 Selects + 2 per-clip) inside a <bin>
+        let binSequences = try doc.nodes(forXPath: "//bin/children/sequence")
+        XCTAssertEqual(binSequences.count, 3)
+
+        // 7. Markers escaped properly and carry hook, score, reasons, and tight flag
+        let markerComments = try doc.nodes(forXPath: "//sequence[@id='sequence-selects']/marker/comment").compactMap(\.stringValue)
+        XCTAssertEqual(markerComments.count, 2)
+        XCTAssertTrue(markerComments[0].contains("Why <speed> & \"focus\" win"))
+        XCTAssertTrue(markerComments[0].contains("Score: 91.5"))
+        XCTAssertTrue(markerComments[0].contains("tight — check audio"))
+        // Verify raw XML escaped &, <, "
+        XCTAssertTrue(xml.contains("Q&amp;A &lt;Hook&gt; &quot;Alpha&quot; &apos;1&apos;"))
+    }
+
+    // MARK: - 7. Export Without Render, Source Bytes Unchanged & Exact XML == CSV Timecode Agreement
+
+    func testExportTimelineXMLWorksWithoutRenderPreservesSourceAndMatchesCSVTimecodes() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchXMLEngine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let episodeURL = tmp.appendingPathComponent("Episode XML.mp4")
+        try await writeSyntheticMP4(to: episodeURL, width: 640, height: 360, durationSeconds: 4.0)
+        let rawBytesBefore = try Data(contentsOf: episodeURL)
+
+        let engine = CatchEditEngine()
+        let (state, _) = try engine.initEditProject(takeURL: episodeURL, fps: 29.97)
+        let projectDir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+
+        let pipeline = ClipPipelineEngine(editEngine: engine)
+        let clipA = ClipCandidate(
+            id: "clip-01",
+            title: "Opening Hook",
+            hookText: "First key idea",
+            rawStart: 0.5,
+            rawEnd: 2.1,
+            snappedStart: 0.533,
+            snappedEnd: 2.135,
+            score: 88.0,
+            approved: true
+        )
+        let clipB = ClipCandidate(
+            id: "clip-02",
+            title: "Closing Point",
+            hookText: "Second key idea",
+            rawStart: 2.4,
+            rawEnd: 3.8,
+            snappedStart: 2.402,
+            snappedEnd: 3.804,
+            score: 81.0,
+            approved: true
+        )
+        let plan = EpisodeClipPlan(episodePath: episodeURL.path, sourceFPS: 29.97, clips: [clipA, clipB])
+        try pipeline.saveClipPlan(plan, in: projectDir)
+
+        // Export XML directly from clips-plan.json with NO render-results.json present
+        let xmlOut = tmp.appendingPathComponent("exports/selects.xml")
+        let writtenURL = try pipeline.exportTimelineXML(projectDir: projectDir, destination: xmlOut, layout: .stringOut)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: writtenURL.path))
+
+        // Verify source file bytes are 100% unchanged
+        XCTAssertEqual(try Data(contentsOf: episodeURL), rawBytesBefore)
+
+        // Verify XML <in>/<out> frames match ClipPipelineEngine.formatPremiereTimecode (used by premiere-edit-list.csv)
+        let doc = try XMLDocument(contentsOf: writtenURL, options: [])
+        let videoClipItems = try doc.nodes(forXPath: "//sequence[@id='sequence-selects']/media/video/track/clipitem")
+        XCTAssertEqual(videoClipItems.count, 2)
+
+        let tb = XMEMLTimebase(fps: plan.sourceFPS)
+        func timecodeToFrames(_ tc: String, timebase: Int) -> Int {
+            let p = tc.split(separator: ":").compactMap { Int($0) }
+            guard p.count == 4 else { return -1 }
+            return ((p[0] * 3600) + (p[1] * 60) + p[2]) * timebase + p[3]
+        }
+
+        for (idx, clip) in [clipA, clipB].enumerated() {
+            let item = videoClipItems[idx]
+            let xmlIn = Int(try item.nodes(forXPath: "in").first?.stringValue ?? "") ?? -1
+            let xmlOut = Int(try item.nodes(forXPath: "out").first?.stringValue ?? "") ?? -1
+            let csvTCIn = ClipPipelineEngine.formatPremiereTimecode(clip.snappedStart, fps: plan.sourceFPS)
+            let csvTCOut = ClipPipelineEngine.formatPremiereTimecode(clip.snappedEnd, fps: plan.sourceFPS)
+            XCTAssertEqual(xmlIn, timecodeToFrames(csvTCIn, timebase: tb.timebase), "XML <in> frame must equal CSV timecode for \(clip.id)")
+            XCTAssertEqual(xmlOut, timecodeToFrames(csvTCOut, timebase: tb.timebase), "XML <out> frame must equal CSV timecode for \(clip.id)")
+        }
+
+        // Verify exportClipDeliverables also writes <slug>-selects.xml and sets bundle.xmlPath
+        let dummyMP4 = projectDir.appendingPathComponent("dummy-clip.mp4")
+        try FileManager.default.copyItem(at: episodeURL, to: dummyMP4)
+        let summary = ClipBatchRenderSummary(
+            brandKitID: "kit-1",
+            brandKitSlug: "starter",
+            brandKitName: "Starter",
+            outcomes: [
+                ClipRenderOutcome(
+                    clipID: clipA.id,
+                    title: clipA.title,
+                    hookText: clipA.hookText,
+                    aspectRatio: "9:16",
+                    cropMode: "zoom_to_speaker",
+                    mp4Path: dummyMP4.path,
+                    srtPath: "",
+                    vttPath: "",
+                    qaVerdict: "PASS",
+                    blockedByQA: false,
+                    sourceStart: clipA.snappedStart,
+                    sourceEnd: clipA.snappedEnd,
+                    durationSeconds: clipA.durationSeconds
+                )
+            ]
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        try enc.encode(summary).write(to: ClipPipelineEngine.renderResultsURL(in: projectDir))
+
+        let delivDir = tmp.appendingPathComponent("deliverables", isDirectory: true)
+        let bundle = try pipeline.exportClipDeliverables(projectDir: projectDir, destinationDir: delivDir)
+        let xmlBundlePath = try XCTUnwrap(bundle.xmlPath)
+        XCTAssertTrue(xmlBundlePath.hasSuffix("-selects.xml"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: xmlBundlePath))
+    }
 }

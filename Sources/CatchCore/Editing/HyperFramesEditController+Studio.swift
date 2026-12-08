@@ -106,9 +106,15 @@ public extension HyperFramesEditController {
             outputWords = sourceWords
         }
 
-        // Load bidirectional revision-ledger.json & project-memory.json
+        // Load bidirectional revision-ledger.json & project-memory.json & clips-plan.json approval count
         revisionLedger = RevisionLedgerStore.load(in: projectDir)
         projectMemory = ProjectMemoryStore.load(in: projectDir)
+        let clipPipe = ClipPipelineEngine(runtime: runtime, editEngine: engine)
+        if let plan = try? clipPipe.loadClipPlan(in: projectDir) {
+            approvedClipCountForXML = plan.clips.filter(\.approved).count
+        } else {
+            approvedClipCountForXML = 0
+        }
 
         // Load Storyboard Beats + Editor's Summary Notes + QA Report + 6-stage checkpoints
         storyboardBeats = StudioReviewArtifactsLoader.loadBeats(in: projectDir, state: projectState)
@@ -899,6 +905,31 @@ public extension HyperFramesEditController {
             try mdLines.joined(separator: "\n").write(to: mdURL, atomically: true, encoding: .utf8)
             NSWorkspace.shared.activateFileViewerSelecting([csvURL, mdURL])
             jobState = .completed("Exported Premiere CSV & Markdown edit list.")
+        } catch {
+            jobState = .failed(error.localizedDescription)
+        }
+    }
+
+    func exportTimelineXMLFromPanel(layout: XMEMLLayout? = nil) {
+        let chosenLayout = layout ?? xmlExportLayout
+        let stem = BrandKit.slugify(projectState?.name ?? CatchEditEngine.takeBaseName(for: bundle.primaryVideoURL))
+        let panel = NSSavePanel()
+        panel.title = "Export Premiere Pro / DaVinci Resolve XML"
+        panel.message = "Exports approved clips from clips-plan.json as FCP7 XMEML (references source media in place; no render required)."
+        panel.allowedContentTypes = [.xml]
+        panel.nameFieldStringValue = "\(stem)-selects.xml"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+
+        let projectDir = resolvedProjectDir
+        let pipe = ClipPipelineEngine(runtime: runtime, editEngine: engine)
+        do {
+            let written = try pipe.exportTimelineXML(
+                projectDir: projectDir,
+                destination: dest,
+                layout: chosenLayout
+            )
+            NSWorkspace.shared.activateFileViewerSelecting([written])
+            jobState = .completed("Exported Premiere/Resolve XML (\(chosenLayout.displayName)) to \(written.lastPathComponent).")
         } catch {
             jobState = .failed(error.localizedDescription)
         }

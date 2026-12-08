@@ -925,6 +925,20 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(ledgerEntries).write(to: ledgerURL, options: .atomic)
 
+        // Also export FCP7 XMEML selects timeline (<slug>-selects.xml) referencing source media in place
+        var exportedXMLPath: String? = nil
+        if plan.clips.contains(where: \.approved) {
+            let xmlURL = dest.appendingPathComponent("\(episodeSlug)-selects.xml")
+            if let written = try? exportTimelineXML(
+                projectDir: projectDir,
+                destination: xmlURL,
+                layout: .both,
+                sequenceName: state.name
+            ) {
+                exportedXMLPath = written.path
+            }
+        }
+
         return ClipDeliverablesBundle(
             destinationDir: dest.path,
             exportedClipCount: exportedCount,
@@ -935,18 +949,82 @@ public final class ClipPipelineEngine: @unchecked Sendable {
             premiereMarkdownPath: premiereMDURL.path,
             premiereCSVPath: premiereCSVURL.path,
             revisionLedgerPath: ledgerURL.path,
-            evidenceStillsDir: stillsRoot.path
+            evidenceStillsDir: stillsRoot.path,
+            xmlPath: exportedXMLPath
         )
+    }
+
+    // MARK: - 5b. Premiere / Resolve FCP7 XMEML Export (No Render Required)
+
+    /// Exports approved clips from `clips-plan.json` directly as an FCP7 XMEML v4 file
+    /// referencing source media in place (no render required).
+    @discardableResult
+    public func exportTimelineXML(
+        projectDir: URL,
+        destination: URL,
+        layout: XMEMLLayout = .both,
+        sequenceName: String? = nil
+    ) throws -> URL {
+        let safeDest = try ExternalMediaImporter.validateSafeFileURL(destination.path)
+        let state = try editEngine.loadState(in: projectDir)
+        let plan = try loadClipPlan(in: projectDir)
+
+        let videoPath = state.streams.screen ?? state.streams.composite ?? state.streams.camera ?? state.streams.primary
+        let videoURL = URL(fileURLWithPath: videoPath).standardizedFileURL
+        let audioPath = state.streams.mic ?? videoPath
+        let audioURL = URL(fileURLWithPath: audioPath).standardizedFileURL
+
+        let videoProbe = ExternalMediaImporter.probeMedia(at: videoURL, runtime: runtime, executor: executor)
+        let videoSource = XMEMLMediaSource(
+            url: videoURL,
+            durationSeconds: max(videoProbe.durationSeconds, state.sourceDuration),
+            width: videoProbe.width ?? state.width,
+            height: videoProbe.height ?? state.height,
+            fps: videoProbe.fps ?? plan.sourceFPS,
+            hasVideo: videoProbe.hasVideo || true,
+            hasAudio: videoProbe.hasAudio || (audioURL == videoURL),
+            sampleRate: videoProbe.sampleRate ?? 48_000,
+            channels: videoProbe.channels ?? 2
+        )
+
+        let audioSource: XMEMLMediaSource?
+        if audioURL != videoURL && FileManager.default.fileExists(atPath: audioURL.path) {
+            let audioProbe = ExternalMediaImporter.probeMedia(at: audioURL, runtime: runtime, executor: executor)
+            audioSource = XMEMLMediaSource(
+                url: audioURL,
+                durationSeconds: max(audioProbe.durationSeconds, state.sourceDuration),
+                width: videoSource.width,
+                height: videoSource.height,
+                fps: plan.sourceFPS,
+                hasVideo: false,
+                hasAudio: true,
+                sampleRate: audioProbe.sampleRate ?? 48_000,
+                channels: audioProbe.channels ?? 1
+            )
+        } else {
+            audioSource = nil
+        }
+
+        let xml = try XMEMLExporter.export(
+            plan: plan,
+            videoSource: videoSource,
+            audioSource: audioSource,
+            layout: layout,
+            sequenceName: sequenceName ?? state.name
+        )
+
+        try FileManager.default.createDirectory(at: safeDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try xml.write(to: safeDest, atomically: true, encoding: .utf8)
+        return safeDest
     }
 
     // MARK: - Formatting Helpers (Premiere Timecode, SRT, VTT)
 
     public static func formatPremiereTimecode(_ seconds: Double, fps: Double = 30.0) -> String {
-        let clampedSec = max(0.0, seconds)
-        let clampedFPS = max(1, Int(fps.rounded()))
-        let totalFrames = Int((clampedSec * Double(clampedFPS)).rounded())
-        let frames = totalFrames % clampedFPS
-        let totalWholeSeconds = totalFrames / clampedFPS
+        let tb = XMEMLTimebase(fps: fps)
+        let totalFrames = tb.frames(for: seconds)
+        let frames = totalFrames % tb.timebase
+        let totalWholeSeconds = totalFrames / tb.timebase
         let secs = totalWholeSeconds % 60
         let mins = (totalWholeSeconds / 60) % 60
         let hours = totalWholeSeconds / 3600

@@ -35,6 +35,7 @@ public final class PodcastClipsSheetModel: ObservableObject {
     @Published public var statusText: String = ""
     @Published public var errorMessage: String?
     @Published public var lastExportBundle: ClipDeliverablesBundle?
+    @Published public var xmlExportLayout: XMEMLLayout = .both
 
     // Project Memory & Cut Brief state (Milestone B)
     @Published public var projectMemory: ProjectMemory = ProjectMemory()
@@ -588,6 +589,49 @@ public final class PodcastClipsSheetModel: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func exportTimelineXMLFromPanel() {
+        guard let currentPlan = plan, currentPlan.clips.contains(where: \.approved) else {
+            errorMessage = "Approve at least one clip before exporting Premiere/Resolve XML."
+            return
+        }
+        let stem = BrandKit.slugify(primaryVideoURL.deletingPathExtension().lastPathComponent)
+        let panel = NSSavePanel()
+        panel.title = "Export Premiere Pro / DaVinci Resolve XML"
+        panel.message = "Exports approved clips as FCP7 XMEML v4 referencing source media in place (no render required)."
+        panel.allowedContentTypes = [.xml]
+        panel.nameFieldStringValue = "\(stem)-selects.xml"
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+
+        isBusy = true
+        errorMessage = nil
+        statusText = "Exporting Premiere/Resolve XMEML…"
+        let pipe = self.pipeline
+        let dir = self.projectDir
+        let layout = self.xmlExportLayout
+        let planToSave = currentPlan
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                try pipe.saveClipPlan(planToSave, in: dir)
+                let written = try pipe.exportTimelineXML(
+                    projectDir: dir,
+                    destination: dest,
+                    layout: layout
+                )
+                await MainActor.run {
+                    self.isBusy = false
+                    self.statusText = "Exported Premiere/Resolve XML (\(layout.displayName)): \(written.lastPathComponent)"
+                    NSWorkspace.shared.activateFileViewerSelecting([written])
+                }
+            } catch {
+                await MainActor.run {
+                    self.isBusy = false
                     self.errorMessage = error.localizedDescription
                 }
             }
@@ -1305,6 +1349,22 @@ public struct PodcastClipsSheetView: View {
                     .font(.caption)
 
                 Spacer()
+
+                Picker("XML Layout", selection: $model.xmlExportLayout) {
+                    ForEach(XMEMLLayout.allCases) { layout in
+                        Text(layout.displayName).tag(layout)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 170)
+                .controlSize(.small)
+
+                Button("Export Premiere/Resolve XML…") {
+                    model.exportTimelineXMLFromPanel()
+                }
+                .controlSize(.regular)
+                .disabled(model.isBusy || (model.plan?.clips.filter(\.approved).isEmpty ?? true))
+                .help("Export approved clips directly to FCP7 XML for Premiere Pro or DaVinci Resolve (no render required)")
 
                 Button("Export Bundle (MP4 + SRT + Premiere List)…") {
                     model.exportDeliverablesFromPanel()

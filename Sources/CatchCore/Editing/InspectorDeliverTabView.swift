@@ -180,13 +180,42 @@ struct InspectorDeliverTabView: View {
         .background(cardBackground)
     }
 
-    // MARK: - NLE Handoff (Premiere CSV/MD & CapCut Draft)
+    // MARK: - NLE Handoff (Premiere/Resolve XML, Premiere CSV/MD & CapCut Draft)
 
     private var nleHandoffCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Pro NLE Handoff", systemImage: "film.stack")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            HStack {
+                Label("Pro NLE Handoff", systemImage: "film.stack")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if controller.approvedClipCountForXML > 0 {
+                    Text("\(controller.approvedClipCountForXML) approved clip\(controller.approvedClipCountForXML == 1 ? "" : "s")")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.green)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Picker("XML Layout", selection: $controller.xmlExportLayout) {
+                    ForEach(XMEMLLayout.allCases) { layout in
+                        Text(layout.displayName).tag(layout)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(maxWidth: 180)
+
+                Button {
+                    controller.exportTimelineXMLFromPanel()
+                } label: {
+                    Label("Export Premiere/Resolve XML…", systemImage: "chevron.left.forwardslash.chevron.right")
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(controller.approvedClipCountForXML == 0)
+                .help("Export approved clips as FCP7 XMEML v4 for Premiere Pro or DaVinci Resolve (no render required)")
+            }
 
             HStack(spacing: 8) {
                 Button("Export Premiere CSV / MD…") {

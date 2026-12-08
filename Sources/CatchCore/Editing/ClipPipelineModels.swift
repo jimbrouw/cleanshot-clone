@@ -277,6 +277,7 @@ public struct ClipDeliverablesBundle: Codable, Equatable, Sendable {
     public let premiereCSVPath: String
     public let revisionLedgerPath: String
     public let evidenceStillsDir: String
+    public let xmlPath: String?
 
     public init(
         destinationDir: String,
@@ -288,7 +289,8 @@ public struct ClipDeliverablesBundle: Codable, Equatable, Sendable {
         premiereMarkdownPath: String,
         premiereCSVPath: String,
         revisionLedgerPath: String,
-        evidenceStillsDir: String
+        evidenceStillsDir: String,
+        xmlPath: String? = nil
     ) {
         self.destinationDir = destinationDir
         self.exportedClipCount = exportedClipCount
@@ -300,6 +302,7 @@ public struct ClipDeliverablesBundle: Codable, Equatable, Sendable {
         self.premiereCSVPath = premiereCSVPath
         self.revisionLedgerPath = revisionLedgerPath
         self.evidenceStillsDir = evidenceStillsDir
+        self.xmlPath = xmlPath
     }
 
     public func jsonDictionary() -> [String: Any] {
