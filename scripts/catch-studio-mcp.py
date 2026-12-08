@@ -35,6 +35,12 @@ EDITING_TOOLS = {
     "update_clip_plan",
     "render_clip_batch",
     "export_clip_deliverables",
+    "get_project_memory",
+    "add_project_note",
+    "get_cut_brief_questions",
+    "save_cut_brief",
+    "search_transcript",
+    "export_timeline_xml",
 }
 
 LONG_RUNNING_TOOLS = {"transcribe_take", "render_take", "qa_take", "tighten_pauses", "score_episode_moments", "render_clip_batch"}
@@ -221,10 +227,11 @@ TOOLS = [
     }, []),
 
     # --- External media import, Brand Kits & 9:16 Podcast-to-Clips pipeline ---
-    ("import_media", "Non-destructively register an external local video/audio episode in place (writes .handoff.json v2, registers in HistoryStore, optionally attaches an existing .srt/.vtt/.txt/.json transcript).", {
+    ("import_media", "Non-destructively register an external local video/audio episode in place (writes .handoff.json v2, registers in HistoryStore, optionally attaches an existing .srt/.vtt/.txt/.json transcript and/or .txt/.md brief).", {
         "media_path": {"type": "string"},
         "title": {"type": "string"},
         "transcript_path": {"type": "string"},
+        "brief_path": {"type": "string"},
     }, ["media_path"]),
     ("import_brand_folder", "Scan a local folder of brand assets (logos, .ttf/.otf/.woff2 fonts, brand guide PDF/TXT/CSS colors, intro/outro stings, music beds, SFX) offline and build a reusable Brand Kit + one-page HTML preview.", {
         "folder_path": {"type": "string"},
@@ -337,10 +344,56 @@ TOOLS = [
         "quality": {"type": "string", "enum": ["draft", "standard", "high"]},
         "include_horizontal": {"type": "boolean"},
     }, []),
-    ("export_clip_deliverables", "Export all QA-passed clips (MP4s, SRT/VTT captions, Premiere HH:MM:SS:FF edit lists in .md/.csv, revision-ledger.json, and QA stills) to destination_dir.", {
+    ("export_clip_deliverables", "Export all QA-passed clips (MP4s, SRT/VTT captions, Premiere HH:MM:SS:FF edit lists in .md/.csv, FCP7 XMEML selects XML, revision-ledger.json, and QA stills) to destination_dir.", {
         "take_path": {"type": "string"},
         "project_dir": {"type": "string"},
         "destination_dir": {"type": "string"},
+    }, ["destination_dir"]),
+
+    # --- Project Memory, Cut Brief, Transcript Search & Premiere/Resolve XMEML ---
+    ("get_project_memory", "Load project-memory.json (brief, notes, http(s) reference links, saved Cut Brief, and clip decision log) for a take or edit project.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+    }, []),
+    ("add_project_note", "Update the project brief, append a note, and/or store an http(s) reference link (stored only, never fetched) in project-memory.json.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "text": {"type": "string"},
+        "brief": {"type": "string"},
+        "link_url": {"type": "string"},
+        "link_title": {"type": "string"},
+        "link_note": {"type": "string"},
+        "source": {"type": "string", "enum": ["user", "agent", "import"]},
+    }, []),
+    ("get_cut_brief_questions", "Deterministically return up to 5 open Cut Brief questions (empty when answered) with data-derived defaults from project memory, Brand Kit, and transcript.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+    }, []),
+    ("save_cut_brief", "Validate and save a Cut Brief (platform, target_clip_count, duration window, tone, must_include, exclude, call_to_action) into project-memory.json and return its deterministic hash.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "platform": {"type": "string", "enum": ["shorts", "reels", "tiktok", "linkedin", "youtube_16x9"]},
+        "target_clip_count": {"type": "integer", "minimum": 1, "maximum": 20},
+        "min_duration": {"type": "number"},
+        "max_duration": {"type": "number"},
+        "tone": {"type": "string", "enum": ["educational", "story", "contrarian", "funny", "inspirational"]},
+        "must_include": {"type": "array", "items": {"type": "string"}},
+        "exclude": {"type": "array", "items": {"type": "string"}},
+        "call_to_action": {"type": "string"},
+    }, []),
+    ("search_transcript", "Search word-level transcript timestamps in transcript.source.json and return up to 50 word-timed hits with surrounding context.", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "query": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+    }, ["query"]),
+    ("export_timeline_xml", "Export approved clips from clips-plan.json directly as Premiere Pro / DaVinci Resolve FCP7 XMEML v4 (references source media in place; no render required).", {
+        "take_path": {"type": "string"},
+        "project_dir": {"type": "string"},
+        "destination_dir": {"type": "string"},
+        "layout": {"type": "string", "enum": ["both", "stringOut", "perClip"]},
+        "filename": {"type": "string"},
+        "sequence_name": {"type": "string"},
     }, ["destination_dir"]),
 ]
 

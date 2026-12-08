@@ -120,6 +120,36 @@ extension LocalStudioBridge {
                 try self.handleExportClipDeliverables(request)
             }
 
+        case "get_project_memory":
+            runEditingAsync(completion: completion) {
+                try self.handleGetProjectMemory(request)
+            }
+
+        case "add_project_note":
+            runEditingAsync(completion: completion) {
+                try self.handleAddProjectNote(request)
+            }
+
+        case "get_cut_brief_questions":
+            runEditingAsync(completion: completion) {
+                try self.handleGetCutBriefQuestions(request)
+            }
+
+        case "save_cut_brief":
+            runEditingAsync(completion: completion) {
+                try self.handleSaveCutBrief(request)
+            }
+
+        case "search_transcript":
+            runEditingAsync(completion: completion) {
+                try self.handleSearchTranscript(request)
+            }
+
+        case "export_timeline_xml":
+            runEditingAsync(completion: completion) {
+                try self.handleExportTimelineXML(request)
+            }
+
         default:
             completion(["error": "Unknown editing action: \(action)"])
         }
@@ -890,11 +920,18 @@ extension LocalStudioBridge {
         } else {
             transcriptPath = nil
         }
+        let briefPath: String?
+        if let rawBrief = request["brief_path"] as? String, !rawBrief.isEmpty {
+            briefPath = try validateNoTraversal(rawBrief).path
+        } else {
+            briefPath = nil
+        }
 
         let result = try ExternalMediaImporter.importFile(
             at: mediaURL,
             title: title,
             transcriptPath: transcriptPath,
+            briefPath: briefPath,
             historyStore: historyStore,
             runtime: editEngine.runtime
         )
@@ -916,6 +953,9 @@ extension LocalStudioBridge {
         if let proj = result.projectDir { payload["project_dir"] = proj.path }
         if let wordCount = result.attachedTranscriptWordCount {
             payload["attached_transcript_word_count"] = wordCount
+        }
+        if let briefSrc = result.attachedBriefSourcePath {
+            payload["attached_brief_path"] = briefSrc
         }
         return payload
     }
@@ -1135,7 +1175,8 @@ extension LocalStudioBridge {
             brandKitID: brandKitID,
             patches: patches,
             reorderIDs: reorderIDs,
-            approveAll: approveAll
+            approveAll: approveAll,
+            decisionSource: .agent
         )
         return [
             "ok": true,
@@ -1182,6 +1223,274 @@ extension LocalStudioBridge {
             "ok": true,
             "project_dir": projectDir.path,
             "deliverables": bundle.jsonDictionary()
+        ]
+    }
+
+    // MARK: - Project Memory, Cut Brief, Transcript Search & Timeline XML Handlers (Milestone D)
+
+    private func handleGetProjectMemory(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveOrInitProjectDirectory(from: request)
+        let memory = ProjectMemoryStore.load(in: projectDir)
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "memory_path": ProjectMemoryStore.memoryFileURL(in: projectDir).path,
+            "memory": memory.jsonDictionary()
+        ]
+    }
+
+    private func handleAddProjectNote(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveOrInitProjectDirectory(from: request)
+        let text = request["text"] as? String
+        let brief = request["brief"] as? String
+        let linkURL = request["link_url"] as? String
+        let linkTitle = request["link_title"] as? String
+        let linkNote = request["link_note"] as? String
+        let sourceRaw = (request["source"] as? String) ?? "agent"
+        let source = ProjectNoteSource(rawValue: sourceRaw) ?? .agent
+
+        let hasText = !(text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasBrief = brief != nil
+        let hasLink = !(linkURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        guard hasText || hasBrief || hasLink else {
+            throw BridgeError.message("Provide at least one of text, brief, or link_url.")
+        }
+
+        var updated = ProjectMemoryStore.load(in: projectDir)
+        if let brief {
+            updated = try ProjectMemoryStore.setBrief(brief, in: projectDir, source: source)
+        }
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated = try ProjectMemoryStore.appendNote(text: text, source: source, in: projectDir)
+        }
+        if let linkURL, !linkURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated = try ProjectMemoryStore.addReferenceLink(url: linkURL, title: linkTitle, note: linkNote, in: projectDir)
+        }
+
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "memory_path": ProjectMemoryStore.memoryFileURL(in: projectDir).path,
+            "memory": updated.jsonDictionary()
+        ]
+    }
+
+    private func handleGetCutBriefQuestions(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveOrInitProjectDirectory(from: request)
+        let memory = ProjectMemoryStore.load(in: projectDir)
+        let state = try? editEngine.loadState(in: projectDir)
+        let transcript = try? editEngine.loadTranscript(at: CatchEditEngine.sourceTranscriptURL(in: projectDir))
+        let existingPlan = try? clipPipelineEngine.loadClipPlan(in: projectDir)
+        let kitSlug = existingPlan?.brandKitID ?? state?.brandKitID
+        let brandKit = kitSlug.flatMap { brandKitStore.loadKit(idOrSlug: $0) }
+        let sourceDuration = state?.sourceDuration ?? (transcript?.words.last?.end ?? 0)
+
+        let questions = CutBriefQuestionGenerator.questions(
+            memory: memory,
+            transcript: transcript,
+            brandKit: brandKit,
+            sourceDuration: sourceDuration
+        )
+        let suggested = CutBriefQuestionGenerator.suggestedCutBrief(
+            memory: memory,
+            transcript: transcript,
+            brandKit: brandKit,
+            sourceDuration: sourceDuration
+        )
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "has_cut_brief": memory.cutBrief != nil,
+            "questions": questions.map { $0.jsonDictionary() },
+            "suggested_brief": suggested.jsonDictionary()
+        ]
+    }
+
+    private func handleSaveCutBrief(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveOrInitProjectDirectory(from: request)
+        let memory = ProjectMemoryStore.load(in: projectDir)
+        let state = try? editEngine.loadState(in: projectDir)
+        let transcript = try? editEngine.loadTranscript(at: CatchEditEngine.sourceTranscriptURL(in: projectDir))
+        let existingPlan = try? clipPipelineEngine.loadClipPlan(in: projectDir)
+        let kitSlug = existingPlan?.brandKitID ?? state?.brandKitID
+        let brandKit = kitSlug.flatMap { brandKitStore.loadKit(idOrSlug: $0) }
+        let defaults = CutBriefQuestionGenerator.suggestedCutBrief(
+            memory: memory,
+            transcript: transcript,
+            brandKit: brandKit,
+            sourceDuration: state?.sourceDuration ?? 0
+        )
+
+        let platform: CutBriefPlatform
+        if let rawPlatform = request["platform"] as? String {
+            guard let parsed = CutBriefPlatform(rawValue: rawPlatform) else {
+                throw CutBriefError.invalidPlatform(rawPlatform)
+            }
+            platform = parsed
+        } else {
+            platform = defaults.platform
+        }
+
+        let tone: CutBriefTone
+        if let rawTone = request["tone"] as? String {
+            guard let parsed = CutBriefTone(rawValue: rawTone) else {
+                throw CutBriefError.invalidTone(rawTone)
+            }
+            tone = parsed
+        } else {
+            tone = defaults.tone
+        }
+
+        let targetCount = (request["target_clip_count"] as? Int) ?? defaults.targetClipCount
+        let minDur = numericDouble(request["min_duration"]) ?? platform.defaultDurationRange.min
+        let maxDur = numericDouble(request["max_duration"]) ?? platform.defaultDurationRange.max
+        let mustInclude = (request["must_include"] as? [String]) ?? defaults.mustInclude
+        let exclude = (request["exclude"] as? [String]) ?? defaults.exclude
+        let cta = (request["call_to_action"] as? String) ?? defaults.callToAction
+
+        let brief = CutBrief(
+            platform: platform,
+            targetClipCount: targetCount,
+            minDuration: minDur,
+            maxDuration: maxDur,
+            tone: tone,
+            mustInclude: mustInclude,
+            exclude: exclude,
+            callToAction: cta
+        )
+        let updated = try ProjectMemoryStore.setCutBrief(brief, in: projectDir)
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "hash": brief.hash,
+            "cut_brief": brief.jsonDictionary(),
+            "memory_path": ProjectMemoryStore.memoryFileURL(in: projectDir).path,
+            "updated_at": updated.updatedAt
+        ]
+    }
+
+    private func handleSearchTranscript(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveProjectDirectory(from: request)
+        guard let rawQuery = request["query"] as? String else {
+            throw BridgeError.message("query is required.")
+        }
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            throw BridgeError.message("query must not be empty.")
+        }
+        let limit = max(1, min(50, (request["limit"] as? Int) ?? 20))
+
+        let txURL = CatchEditEngine.sourceTranscriptURL(in: projectDir)
+        let doc = try editEngine.loadTranscript(at: txURL)
+        let words = doc.words
+        guard !words.isEmpty else {
+            return [
+                "ok": true,
+                "project_dir": projectDir.path,
+                "query": query,
+                "count": 0,
+                "hits": []
+            ]
+        }
+
+        func normalizeToken(_ s: String) -> String {
+            let scalars = s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "'" }
+            return String(String.UnicodeScalarView(scalars))
+        }
+
+        let queryTokens = query.split { $0.isWhitespace || $0.isNewline }.map(String.init).map(normalizeToken).filter { !$0.isEmpty }
+        let normalizedWords = words.map { normalizeToken($0.text) }
+        var hits: [[String: Any]] = []
+
+        if !queryTokens.isEmpty && words.count >= queryTokens.count {
+            let spanLen = queryTokens.count
+            let contextWindow = 6
+            var idx = 0
+            while idx <= words.count - spanLen && hits.count < limit {
+                var matched = true
+                for offset in 0..<spanLen {
+                    let wordTok = normalizedWords[idx + offset]
+                    let qTok = queryTokens[offset]
+                    if spanLen == 1 {
+                        if !wordTok.contains(qTok) {
+                            matched = false
+                            break
+                        }
+                    } else if wordTok != qTok {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let startWord = words[idx]
+                    let endWord = words[idx + spanLen - 1]
+                    let matchedText = words[idx..<(idx + spanLen)].map(\.text).joined(separator: " ")
+                    let beforeStart = max(0, idx - contextWindow)
+                    let beforeText = beforeStart < idx ? words[beforeStart..<idx].map(\.text).joined(separator: " ") : ""
+                    let afterStart = idx + spanLen
+                    let afterEnd = min(words.count, afterStart + contextWindow)
+                    let afterText = afterStart < afterEnd ? words[afterStart..<afterEnd].map(\.text).joined(separator: " ") : ""
+
+                    hits.append([
+                        "start": startWord.start,
+                        "end": endWord.end,
+                        "text": matchedText,
+                        "context_before": beforeText,
+                        "context_after": afterText
+                    ])
+                    idx += spanLen
+                } else {
+                    idx += 1
+                }
+            }
+        }
+
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "query": query,
+            "count": hits.count,
+            "hits": hits
+        ]
+    }
+
+    private func handleExportTimelineXML(_ request: [String: Any]) throws -> [String: Any] {
+        let projectDir = try resolveProjectDirectory(from: request)
+        guard let rawDest = request["destination_dir"] as? String, !rawDest.isEmpty else {
+            throw BridgeError.message("destination_dir is required.")
+        }
+        let destDir = try validateNoTraversal(rawDest)
+        let layoutRaw = (request["layout"] as? String) ?? "both"
+        guard let layout = XMEMLLayout(flexibleRawValue: layoutRaw) else {
+            throw BridgeError.message("layout must be one of: both, stringOut, perClip.")
+        }
+        let state = try editEngine.loadState(in: projectDir)
+        let plan = try clipPipelineEngine.loadClipPlan(in: projectDir)
+        let approvedCount = plan.clips.filter(\.approved).count
+
+        let requestedName = (request["filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName: String
+        if let requestedName, !requestedName.isEmpty {
+            guard !requestedName.contains("/") && !requestedName.contains("..") else {
+                throw BridgeError.message("filename must not contain path separators or traversal.")
+            }
+            fileName = requestedName.hasSuffix(".xml") ? requestedName : "\(requestedName).xml"
+        } else {
+            fileName = "\(BrandKit.slugify(state.name))-selects.xml"
+        }
+        let destFile = destDir.appendingPathComponent(fileName)
+        let written = try clipPipelineEngine.exportTimelineXML(
+            projectDir: projectDir,
+            destination: destFile,
+            layout: layout,
+            sequenceName: request["sequence_name"] as? String
+        )
+        return [
+            "ok": true,
+            "project_dir": projectDir.path,
+            "xml_path": written.path,
+            "layout": layout.rawValue,
+            "approved_clip_count": approvedCount
         ]
     }
 

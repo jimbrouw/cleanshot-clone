@@ -74,54 +74,63 @@ Catch's `LocalMacVideoEditingRuntime` automatically discovers Homebrew (`/opt/ho
 ```
 
 **Security boundary (Read/Edit vs. Capture):**
-- Without `CATCH_CAPTURE_KEY`, the MCP server exposes **23 non-destructive editing, Brand Kit, and Podcast-to-Clips tools** (`list_takes`, `selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript`, `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`, `import_media`, `import_brand_folder`, `list_brand_kits`, `save_brand_kit`, `score_episode_moments`, `update_clip_plan`, `render_clip_batch`, `export_clip_deliverables`).
+- Without `CATCH_CAPTURE_KEY`, the MCP server exposes **29 non-destructive editing, Brand Kit, Project Memory, Cut Brief, Transcript Search, XMEML, and Podcast-to-Clips tools** (`list_takes`, `selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript`, `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`, `import_media`, `import_brand_folder`, `list_brand_kits`, `save_brand_kit`, `score_episode_moments`, `update_clip_plan`, `render_clip_batch`, `export_clip_deliverables`, `get_project_memory`, `add_project_note`, `get_cut_brief_questions`, `save_cut_brief`, `search_transcript`, `export_timeline_xml`).
 - To additionally expose live capture controls (`load_script`, `screenshot`, `start`, `pause`, `resume`, `stop`, `status`), pass the key shown in Catch Settings via the `CATCH_CAPTURE_KEY` environment variable in your MCP client config.
 
 ---
 
-## 2. In-App "Edit with HyperFrames" Workflow (Review Take)
+## 2. Video Studio UX v2 Tour (Home + 2-Column Review Studio)
 
-Open any recorded take in **Catch Review Take** to use the native editing panel:
+Catch's native macOS Video Studio brings together project intake, outcome-driven AI skill lanes, a dark Cinema Stage, interactive word-transcript editing, threaded revision notes, and one-click delivery without ever copying or modifying raw source media:
 
-- **Runtime Status Banner:** Displays live `VideoEditingRuntime` readiness (Node, HyperFrames, FFmpeg, Whisper, `tools/video-qa`) with expandable per-tool diagnostics and a **Settings** link for path overrides.
-- **Quick Deterministic Presets (no LLM required):**
-  - **Tighten Silences** — Runs `silencedetect` + `edl-tighten` (`tighten_pauses`), trims dead air via single-pass FFmpeg into `composition/media/`, remaps word timings, renders a new version, and runs QA.
-  - **Polish Screen Demo** — Applies Tella-style gradient backdrop, rounded corners, drop shadow, padding, and automatic multi-stream `screen_with_pip` / layout framing, then renders + runs QA.
-  - **Burn Karaoke Captions** — Generates or loads word-level timestamps (Catch captions sidecar or Whisper), enables word-highlighted karaoke captions in the HyperFrames composition, renders, and runs QA.
-  - **Run QA Check** — Executes `tools/video-qa` on the active version and updates its QA badge and report link.
-- **Agent Edit Flow:**
-  - Pre-fills custom instructions from the take's `.handoff.json` `edit_notes`.
-  - Initializes the `.catch-edit/` sidecar, saves `agent-instructions.md`, and invokes the configured local agent/CLI or hands off cleanly to MCP with live progress, collapsible logs, and **Cancel** support.
-  - Auto-registers and selects the newly rendered version on completion; on failure or cancellation, the raw take remains intact and playable.
-- **Version Switcher, QA Badges & Delivery:**
-  - Switch instantly between **Raw Take** and rendered versions (`v1`, `v2`, ...) directly in the Review Take player.
-  - View `PASS` / `PASS_WITH_WARNINGS` / `FAIL` badges and open the generated `qa-report.md` or launch the local Review Canvas (`serve-review.py` on `127.0.0.1`).
-  - **Export Copy**, **Reveal in Finder**, and **Upload to Google Drive** explicitly display and honor the selected target (**Raw Take**, **HyperFrames vN**, or **Trimmed Copy**).
+- **Video Studio Home (`⌘⇧E`):**
+  - Drop zone imports `.mp4`, `.mov`, `.m4v`, `.mkv`, `.wav`, and `.m4a` files **in place** via `ExternalMediaImporter`, alongside quick-open pills for recent multi-stream Catch Studio takes.
+  - **Reference Reel slot** accepts a local file, path, or URL and arms the `reel-style-clone` workflow (`STYLE-GUIDE.md`).
+  - **Visual Brand Kit picker** displays 4-color swatches, primary font, crop badge, `Import Brand Folder…`, and one-page HTML `Preview`.
+  - **Recent Projects grid** renders async `AVAssetImageGenerator` poster frames, duration/aspect/QA badges (`Raw` | `v2 · QA PASS`), and a live 6-stage checkpoint strip (`Ingest → Style → Storyboard → Sound → QA → Review`) synced with `.catch-edit/` and `editor.py project status`.
+- **2-Column Review Studio (`minWidth 1120 × minHeight 740`):**
+  - **Unified Toolbar:** Version pills with QA dots (`Raw`, `v1`, `v2`), synchronized **A/B Compare** (`Raw` vs `vN` or `v1` vs `v2` with editable time offset), **390pt Phone** legibility preview, **Open Timeline Studio** (`⌘E`), and **Export / Share**.
+  - **Cinema Stage & Scrubber (Left):** Adaptively frames both `9:16` and `16:9` footage. Beneath it, the Frame.io-style scrubber displays storyboard beat ticks, red EDL cuts, draggable In/Out handles, and numbered comment pins (all click-to-seek).
+  - **Studio Keyboard Shortcuts (automatically suppressed while any text field has focus):** `Space` (play/pause), `←`/`→` (±1 frame), `Shift+←`/`Shift+→` (±1 s), `I`/`O` (In/Out), `C` (opens inline comment composer & auto-captures a PNG grab at that exact frame), `⌘E` (Open Timeline Studio).
+  - **Create Tab:** 6-stage stepper (`Intake → Style & Crops → Storyboard → Compose & Sound → 4-Layer QA → Ready`), all 9 outcome-named Skill Lanes (`Auto Full Edit`, `Branded Motion-Graphics Ad`, `Clone Reference Reel`, `Creator Signature Reel`, `Screen + Camera Demo`, `Podcast / Hook Splitter`, `Hook A/B Variations`, `Image-Overlay Essay`, `AI Audio Polish`), Cut Brief card & Project Notes disclosure, Reference Reel slot, Brand Kit picker, real-frame **Visual 9:16 Crop A/B** cards (`Zoom to Speaker` vs `Blur-Pad`), offline Quick Presets, and the **Run Skill Edit** local agent runner (`claude` / `codex` with Settings override, streaming logs, Cancel, auto-import of `vN.mp4`, and **Copy Prompt for External IDE** in the overflow menu).
+  - **Storyboard Tab:** Green/amber/red **Editor's Summary** cards (cuts, time removed, decisions needing approval), clickable **Beat Map**, and one **Interactive Word Transcript** (click to seek, drag-select or Shift-click to **Cut Selection** into cumulative `edl.json` or **Add Card / Callout / Zoom**, plus inline caption edits).
+  - **Review & QA Tab:** Threaded revision notes with `All` / `Open` / `Resolved` filters synced two-way with `revision-ledger.json`, before/after frame evidence, one-click **Run Revision Round from Open Notes** (Stage 6 loop → `v(N+1).mp4` → per-note QA evidence), and 4-layer QA cards whose flagged issues click-to-seek to the exact frame.
+  - **Deliver Tab:** Active target selector (`Raw Take` / `HyperFrames vN` / `Trimmed Copy`), trimmed MP4 copy, remapped `.SRT`/`.VTT`, Local & `here.now` Review Canvas (copy/open URL), **Premiere Pro / DaVinci Resolve FCP7 XML**, Premiere CSV/MD edit lists, CapCut draft handoff, and Google Drive sharing.
 
 ---
 
-## 2.5 External Media Import, Brand Kits & 9:16 Podcast-to-Clips Pipeline
+## 2.5 External Media Import, Project Memory, Cut Brief, Brand Kits & Premiere/Resolve XML
 
-Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.wav`, `.m4a`) into branded vertical `9:16` (and optional horizontal `16:9`) clips completely offline:
+Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v`, `.mkv`, `.wav`, `.m4a`) into branded vertical `9:16` (and optional horizontal `16:9`) clips or editable NLE timelines completely offline:
 
 1. **Non-Destructive External Import (`File -> Import Video / Episode…`, `⌘I` or `import_media`):**
    - References source files **in place** (never copies or overwrites large multi-GB episode/ProRes files).
-   - Probes streams via AVFoundation / `ffprobe`, writes `<Name>.handoff.json` v2 with `TakeMediaStamp` immutability tracking, registers the episode in `HistoryStore`, and optionally attaches an existing `.srt`, `.vtt`, `.txt`, or Whisper `.json` transcript into `<Name>.catch-edit/`.
-2. **Reusable Brand Kits, Auto-Import from Brand Folder & "No Brand, No Edit" Safeguard:**
+   - Probes streams via AVFoundation / `ffprobe`, writes `<Name>.handoff.json` v2 with `TakeMediaStamp` immutability tracking, registers the episode in `HistoryStore`, and optionally attaches an existing `.srt`, `.vtt`, `.txt`, or Whisper `.json` transcript and/or a `.txt`/`.md` project brief (`brief_path`) into `<Name>.catch-edit/`.
+2. **Project Memory (`<Episode>.catch-edit/project-memory.json`) & Cut Brief Soft Gate:**
+   - Stores the episode's `brief` (≤ 20,000 chars), dated `notes` (≤ 200 notes, ≤ 4,000 chars each, tagged `user` | `agent` | `import`), `referenceLinks` (`http://` / `https://` only — stored as context and never fetched), the validated `cutBrief` (with deterministic SHA-256 `hash`), and the clip `decisions` log (`approved`, `rejected`, `bounds`, `reorder`, `rescored`).
+   - **Soft gate before scoring:** `score_episode_moments` (and `ClipPipelineEngine.scoreMoments`) requires a saved `CutBrief` unless `skip_brief: true` is passed. When no brief exists, it returns `{ "ok": false, "error": "missing_cut_brief", "questions": [...] }` containing at most 5 deterministic questions for fields still open (automatically skipping fields implied by the Brand Kit aspect ratio, stated in the project brief, or already answered), with data-derived defaults. Passing `skip_brief: true` preserves Step 1 scoring byte-for-byte.
+   - **Brief-aware scoring:** `CutBriefScoring.adjust` runs after base window scoring and before greedy ranking — adding `+15` per matching whole-word `mustInclude` term (capped at `+30`, reason `matches brief: "<term>"`), dropping windows matching any `exclude` term (reported as `"N excluded by brief"`), and adding `+5` for matching `tone`.
+   - **Stage & agent integration:** The `Intake` stage completes once a Cut Brief is saved or explicitly skipped, and **Run Skill Edit** injects Project Memory, the active Cut Brief, and recent decisions into the structured agent prompt.
+3. **Reusable Brand Kits, Auto-Import from Brand Folder & "No Brand, No Edit" Safeguard:**
    - **Auto-learn from any folder (`File -> Import Brand Folder…`, Review Take -> `Import Brand Folder…`, or `import_brand_folder`):** Scans a local folder of brand assets offline—detecting custom `.ttf`/`.otf`/`.woff2` fonts via CoreText (auto-loaded via `@font-face` without Font Book), logos (`.svg`/`.png`), `#HEX` brand colors from PDF/MD/TXT/CSS brand guides and logo pixels, intro/outro video stings (auto-stitched onto clips when set), music beds, and SFX folders—then shows a 1-screen confirmation sheet before saving and opening the live preview.
    - Stored as open JSON files in `~/Library/Application Support/Catch/BrandKits/<slug>.json` (exportable/importable for shared client folders).
    - Stores palette, background gradient/solid, typography, karaoke caption config, `9:16` / `1:1` / `16:9` / `4:5` safe zones (default `9:16`: top `14%`, bottom `26%`), `cropMode` (`zoom_to_speaker` | `blur_pad` | `center_fill`), optional logo watermark, intro/outro, optional local music bed with FFmpeg sidechain ducking (`-18 dB` default), and `datedRules` for revision learnings.
    - Generates a self-contained **one-page HTML Brand Preview** (`Preview Brand Kit`) showing swatches, typography, sample hook card, sample karaoke caption, safe-zone overlay, and dated rules.
    - Enforces the **"No Brand, No Edit" safeguard**: `render_clip_batch` refuses to render without an assigned Brand Kit (unless `allow_default_brand: true` is explicitly supplied) and returns a structured `missing_brand_kit` payload with recommended setup questions.
-3. **Offline Moment Scorer, Waveform-Snapped Cuts & Batch Export (`Podcast → 9:16 Clips` in Review Take):**
+4. **Offline Moment Scorer, Inline Audition, Waveform-Snapped Cuts & Batch Export (`Podcast → 9:16 Clips`):**
    - Scores `transcript.source.json` + FFmpeg audio energy stats into ranked, non-overlapping 20–65s self-contained candidates saved to `<Episode>.catch-edit/clips-plan.json` (respecting major silence/topic breaks and rewarding question/stat/story hooks + clean sentence closures).
-   - Pads cuts (`120 ms` default), searches `±200 ms` via FFmpeg `silencedetect` to snap to quiet points, adds `15 ms` audio fades, and flags `"tight — check audio"` when no silence exists near a boundary.
-   - Renders approved clips in `9:16` (`1080×1920`) using **`zoom_to_speaker`** or **`blur_pad`** (blurred 9:16 background video behind crisp centered foreground) with karaoke captions, 3-second hook title card, logo watermark, and optional ducked music bed.
-   - Runs `tools/video-qa` Layer 1 + Layer 2, extracts per-card/hook/caption verification PNG stills into `qa/v1/inspect/`, blocks `FAIL` clips from auto-export, and exports a deliverables bundle containing `9:16` (and optional `16:9`) MP4s, output-time `.srt` + `.vtt` captions, `premiere-edit-list.md` + `premiere-edit-list.csv` (`HH:MM:SS:FF` source timecodes), `revision-ledger.json`, and `qa-stills/`.
+   - Pads cuts (`120 ms` default), searches `±200 ms` via FFmpeg `silencedetect` to snap to quiet points, adds `15 ms` audio fades, and flags `"tight — check audio"` with one-click `Play Boundary (-2s)` and `Out Seam (-2s)` audition buttons.
+   - Inline audition player plays `snappedStart → snappedEnd`, midpoint `9:16` **Zoom to Speaker** vs **Blur-Pad** visual crop cards, editable hook titles, and clickable QA verification stills.
+   - Renders approved clips in `9:16` (`1080×1920`) and exports deliverables containing MP4s, `.srt` + `.vtt` captions, `premiere-edit-list.md` + `premiere-edit-list.csv`, `<slug>-selects.xml` (FCP7 XMEML), `revision-ledger.json`, and `qa-stills/`.
+5. **Premiere Pro & DaVinci Resolve Timeline Export (FCP7 XMEML v4 — No Render Required):**
+   - Available in the **Deliver** tab, the **Podcast Clips** sheet (**Export Premiere/Resolve XML…**), and over MCP (`export_timeline_xml`) as soon as any clip is approved in `clips-plan.json` — no HyperFrames render required.
+   - References raw source media in place (`file://localhost/…` with UTF-8 percent-encoding), maps NTSC rates (`23.976` → `24/TRUE`, `29.97` → `30/TRUE`, `59.94` → `60/TRUE`), shares one half-up frame-rounding helper with `premiere-edit-list.csv`/`.md`, links separate mic streams via `<link>`, includes one marker per clip (title, hook, score, reasons, tight warning), and supports layouts `both` (default `<bin>` with Selects string-out + per-clip sequences), `stringOut`, and `perClip`.
+   - **Importing into Adobe Premiere Pro:** Open your project → **File → Import…** (`⌘I`) → choose `<slug>-selects.xml`. Premiere opens the bin with the **Selects** string-out sequence (1s gaps between clips) and individual per-clip sequences linked directly to your original media with clip markers intact.
+   - **Importing into DaVinci Resolve:** Open your project → **File → Import → Timeline…** (`⇧⌘I`) → choose `<slug>-selects.xml` (or **File → Import → XML…**). Ensure *"Automatically import source clips into media pool"* is checked so Resolve links the original source streams in place with V1 + A1/A2 synced and markers preserved.
 
 ---
 
-## 3. Available Catch Studio MCP Tools (30 Tools)
+## 3. Available Catch Studio MCP Tools (36 Tools)
 
 ### Recording & Status (Capture tools require `CATCH_CAPTURE_KEY`)
 - `status` — Get Studio state and any recording error.
@@ -149,14 +158,22 @@ Catch supports turning any local video or podcast episode (`.mp4`, `.mov`, `.m4v
 - `qa_take` — Run `tools/video-qa --lane hyperframes` against a rendered MP4, returning structured verdict, issues, and report/evidence paths.
 
 ### External Media Import, Brand Kits & 9:16 Podcast-to-Clips
-- `import_media` — Non-destructively register a local video/audio episode in place (`.handoff.json` v2 + `HistoryStore` + optional `.srt`/`.vtt`/`.txt`/Whisper `.json` transcript).
+- `import_media` — Non-destructively register a local video/audio episode in place (`.handoff.json` v2 + `HistoryStore` + optional `.srt`/`.vtt`/`.txt`/Whisper `.json` transcript and optional `.txt`/`.md` `brief_path`).
 - `import_brand_folder` — Offline-scan a local folder of logos, custom fonts (`.ttf`/`.otf`/`.woff2`), PDF/text brand guides, intro/outro stings, music beds, and SFX to auto-build a Brand Kit + one-page HTML preview.
 - `list_brand_kits` — List saved local Brand Kit JSON files.
 - `save_brand_kit` — Create/update a Brand Kit JSON (palette, typography, captions, crop mode, safe zones, local assets, `dated_rules` / `append_rule`) and generate its one-page HTML specimen preview.
-- `score_episode_moments` — Score a transcribed episode offline into ranked, non-overlapping, waveform-snapped clip candidates (`clips-plan.json`).
-- `update_clip_plan` — Approve, reject, reorder, assign a Brand Kit, or adjust clip bounds, hooks, crop modes (`zoom_to_speaker` / `blur_pad` / `center_fill`), and aspect ratios.
+- `score_episode_moments` — Score a transcribed episode offline into ranked, non-overlapping, waveform-snapped clip candidates (`clips-plan.json`); enforces the Cut Brief soft gate (`missing_cut_brief` with open questions) unless `skip_brief: true` is passed.
+- `update_clip_plan` — Approve, reject, reorder, assign a Brand Kit, or adjust clip bounds, hooks, crop modes (`zoom_to_speaker` / `blur_pad` / `center_fill`), and aspect ratios (logging every decision to `project-memory.json`).
 - `render_clip_batch` — Render approved clips locally with Brand Kit + waveform-snapped cuts + `tools/video-qa` + per-card evidence stills (enforcing the "No Brand, No Edit" safeguard).
-- `export_clip_deliverables` — Export QA-passed MP4s, `.srt`/`.vtt` captions, `premiere-edit-list.{md,csv}` (`HH:MM:SS:FF` timecodes), `revision-ledger.json`, and QA stills.
+- `export_clip_deliverables` — Export QA-passed MP4s, `.srt`/`.vtt` captions, `premiere-edit-list.{md,csv}` (`HH:MM:SS:FF` timecodes), `<slug>-selects.xml` (FCP7 XMEML), `revision-ledger.json`, and QA stills.
+
+### Project Memory, Cut Brief, Transcript Search & Premiere/Resolve XMEML
+- `get_project_memory` — Return `project-memory.json` (brief, notes, stored `http(s)` reference links, saved Cut Brief, and clip decision log).
+- `add_project_note` — Set/update the project brief, append a note (`user` | `agent` | `import`), and/or store an `http(s)` reference link (stored only, never fetched).
+- `get_cut_brief_questions` — Deterministically return up to 5 open Cut Brief questions (empty once answered) with data-derived defaults from memory, Brand Kit, and transcript n-grams.
+- `save_cut_brief` — Validate and persist a Cut Brief (`platform`, `target_clip_count`, `min_duration`, `max_duration`, `tone`, `must_include`, `exclude`, `call_to_action`) and return its deterministic SHA-256 `hash`.
+- `search_transcript` — Search `transcript.source.json` and return up to 50 word-timed hits (`start`, `end`, `text`, `context_before`, `context_after`).
+- `export_timeline_xml` — Export approved clips from `clips-plan.json` directly as Premiere Pro / DaVinci Resolve FCP7 XMEML v4 (`both` | `stringOut` | `perClip`), referencing source files in place with no render required.
 
 ---
 

@@ -65,3 +65,13 @@ Legend: **✅ Verified** (already met criterion), **⚠️ Partial → Fixed** (
 | 4.2 | `Play Boundary (-2s)` appears on tight badges, and in/out seam buttons are available. | ✅ Verified | ✅ Verified | `Sources/CatchCore/Editing/PodcastClipsSheetView.swift` (L113–123, L818–829, L901–917), `VideoStudioUXv2Tests.testAgentCLIDetectionStreamingSkillRunnerAndStage6RevisionLoop` | Tight badge button + In/Out seam audition controls verified. |
 | 4.3 | Zoom vs Blur-Pad 9:16 previews taken from clip's midpoint frame. | ✅ Verified | ✅ Verified | `Sources/CatchCore/Editing/PodcastClipsSheetView.swift` (L125–127, L179–199, L952–979), `VisualCropPreviewService.swift` | Uses `PodcastClipsSheetModel.midpointTimestamp(for:)` to render both 9:16 cards. |
 | 4.4 | Hook titles editable inline, and rendered QA stills can be clicked. | ✅ Verified | ✅ Verified | `Sources/CatchCore/Editing/PodcastClipsSheetView.swift` (L922–949, L1076–1094) | Inline `TextField`s for title & hook card text; clickable QA verification stills open lightbox modal. |
+
+---
+
+## 3. Step 2 Integration Addendum (Milestones B, C & D)
+
+All cross-milestone UX v2 integration hooks noted above are now implemented and test-verified:
+
+- **Milestone B (`b26a17d`):** Cut Brief card + Project Notes disclosure integrated into `InspectorCreateTabView.swift` and `PodcastClipsSheetView.swift`; `"N excluded by brief"` and brief-match badges displayed in clip rows; `Intake` stage in `ProjectStageStatus.swift` requires a saved or skipped Cut Brief; Project Memory, Cut Brief, and decisions injected into `SkillLaneCatalog.buildStructuredPrompt`.
+- **Milestone C (`54a244a`):** **Export Premiere/Resolve XML…** with layout picker (`both` / `stringOut` / `perClip`) integrated into `InspectorDeliverTabView.swift` and `PodcastClipsSheetView.swift` (no render required); `XMEMLTimebase.frames(_:fps:)` shared with `ClipPipelineEngine.formatPremiereTimecode`; `exportClipDeliverables` writes `<slug>-selects.xml`.
+- **Milestone D:** All 6 MCP tools (`get_project_memory`, `add_project_note`, `get_cut_brief_questions`, `save_cut_brief`, `search_transcript`, `export_timeline_xml`), `import_media.brief_path`, and `score_episode_moments.skip_brief` / `missing_cut_brief` added to `LocalStudioBridge` and `scripts/catch-studio-mcp.py`, verified in `HyperFramesMCPEditingTests.swift`, and documented in `HYPERFRAMES_EDITING.md`.

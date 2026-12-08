@@ -61,7 +61,13 @@ final class LocalStudioBridge: ObservableObject {
         "score_episode_moments",
         "update_clip_plan",
         "render_clip_batch",
-        "export_clip_deliverables"
+        "export_clip_deliverables",
+        "get_project_memory",
+        "add_project_note",
+        "get_cut_brief_questions",
+        "save_cut_brief",
+        "search_transcript",
+        "export_timeline_xml"
     ]
 
     func enable() {

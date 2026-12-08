@@ -235,19 +235,26 @@ final class HyperFramesMCPEditingTests: XCTestCase {
         XCTAssertTrue(namesNoKey.contains("qa_take"))
         XCTAssertTrue(namesNoKey.contains("import_edited_take"))
         XCTAssertTrue(namesNoKey.contains("open_review"))
+        XCTAssertTrue(namesNoKey.contains("get_project_memory"))
+        XCTAssertTrue(namesNoKey.contains("add_project_note"))
+        XCTAssertTrue(namesNoKey.contains("get_cut_brief_questions"))
+        XCTAssertTrue(namesNoKey.contains("save_cut_brief"))
+        XCTAssertTrue(namesNoKey.contains("search_transcript"))
+        XCTAssertTrue(namesNoKey.contains("export_timeline_xml"))
+        XCTAssertEqual(namesNoKey.count, 29)
         XCTAssertFalse(namesNoKey.contains("start"))
         XCTAssertFalse(namesNoKey.contains("stop"))
         XCTAssertFalse(namesNoKey.contains("status"))
         XCTAssertFalse(namesNoKey.contains("load_script"))
         XCTAssertNotNil(withoutKey[1]["error"], "Calling capture tool without capture key must fail")
 
-        // With CATCH_CAPTURE_KEY: all 30 tools appear (7 capture + 23 editing)
+        // With CATCH_CAPTURE_KEY: all 36 tools appear (7 capture + 29 editing)
         let withKey = try await sendMCPRequests([
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [:]]
         ], captureKey: "dummy-session-key")
         let toolsWithKey = try XCTUnwrap((withKey[0]["result"] as? [String: Any])?["tools"] as? [[String: Any]])
         let namesWithKey = Set(toolsWithKey.compactMap { $0["name"] as? String })
-        XCTAssertEqual(namesWithKey.count, 30)
+        XCTAssertEqual(namesWithKey.count, 36)
         XCTAssertTrue(namesWithKey.contains("start"))
         XCTAssertTrue(namesWithKey.contains("load_script"))
         XCTAssertTrue(namesWithKey.contains("import_media"))
@@ -611,5 +618,237 @@ final class HyperFramesMCPEditingTests: XCTestCase {
 
         // Raw source recording remained completely unmodified throughout the entire edit pipeline!
         XCTAssertEqual(try TakeMediaStamp.from(url: screenURL, requireMP4: true), rawScreenStamp)
+    }
+
+    @MainActor
+    func testProjectMemoryCutBriefSearchTranscriptAndTimelineXMLMCPTools() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchMCPBriefXML-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let episodeURL = tmp.appendingPathComponent("Episode Brief MCP.mp4")
+        try await writeSyntheticMP4(to: episodeURL, width: 640, height: 360, durationSeconds: 4.0)
+
+        let transcriptURL = tmp.appendingPathComponent("episode.srt")
+        try """
+        1
+        00:00:00,200 --> 00:00:01,900
+        How do growth loops drive customer retention faster than paid ads?
+
+        2
+        00:00:02,100 --> 00:00:03,800
+        Retention compounds every quarter when onboarding is effortless.
+        """.write(to: transcriptURL, atomically: true, encoding: .utf8)
+
+        let briefURL = tmp.appendingPathComponent("brief.md")
+        try "Target LinkedIn audience with educational framing.".write(to: briefURL, atomically: true, encoding: .utf8)
+
+        let xmlDestDir = tmp.appendingPathComponent("xml-exports", isDirectory: true)
+        let testHistory = HistoryStore(rootDirectory: tmp.appendingPathComponent("History", isDirectory: true))
+        let testBrandStore = BrandKitStore(directory: tmp.appendingPathComponent("BrandKits", isDirectory: true))
+        let bridge = LocalStudioBridge.shared
+
+        let originalHistory = bridge.historyStore
+        let originalEngine = bridge.editEngine
+        let originalBrandStore = bridge.brandKitStore
+        let originalClipOverride = bridge.clipPipelineEngineOverride
+        defer {
+            bridge.disable()
+            bridge.historyStore = originalHistory
+            bridge.editEngine = originalEngine
+            bridge.brandKitStore = originalBrandStore
+            bridge.clipPipelineEngineOverride = originalClipOverride
+        }
+
+        bridge.historyStore = testHistory
+        bridge.brandKitStore = testBrandStore
+        bridge.editEngine = CatchEditEngine()
+        bridge.clipPipelineEngineOverride = nil
+        bridge.enable()
+
+        // All 6 new tools work WITHOUT CATCH_CAPTURE_KEY; capture tools still refuse without it
+        let replies = try await sendMCPRequests([
+            // 1. import_media with brief_path + transcript_path
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": [
+                "name": "import_media",
+                "arguments": [
+                    "media_path": episodeURL.path,
+                    "transcript_path": transcriptURL.path,
+                    "brief_path": briefURL.path
+                ]
+            ]],
+            // 2. get_project_memory
+            ["jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": [
+                "name": "get_project_memory",
+                "arguments": ["take_path": episodeURL.path]
+            ]],
+            // 3. add_project_note (note + http link)
+            ["jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": [
+                "name": "add_project_note",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "text": "Prefer concise opening hooks.",
+                    "link_url": "https://example.com/campaign",
+                    "link_title": "Campaign Doc"
+                ]
+            ]],
+            // 4. get_cut_brief_questions (before saving Cut Brief -> non-empty, <=5)
+            ["jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": [
+                "name": "get_cut_brief_questions",
+                "arguments": ["take_path": episodeURL.path]
+            ]],
+            // 5. score_episode_moments WITHOUT brief -> must return missing_cut_brief + questions
+            ["jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": [
+                "name": "score_episode_moments",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "min_duration": 3.0,
+                    "max_duration": 10.0
+                ]
+            ]],
+            // 6. save_cut_brief
+            ["jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": [
+                "name": "save_cut_brief",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "platform": "linkedin",
+                    "target_clip_count": 2,
+                    "min_duration": 3.0,
+                    "max_duration": 10.0,
+                    "tone": "educational",
+                    "must_include": ["retention"],
+                    "exclude": ["sponsor"]
+                ]
+            ]],
+            // 7. get_cut_brief_questions AFTER saving Cut Brief -> empty
+            ["jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": [
+                "name": "get_cut_brief_questions",
+                "arguments": ["take_path": episodeURL.path]
+            ]],
+            // 8. score_episode_moments AFTER saving Cut Brief -> succeeds with cutBriefHash
+            ["jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": [
+                "name": "score_episode_moments",
+                "arguments": ["take_path": episodeURL.path]
+            ]],
+            // 9. search_transcript (word-timed hits with context)
+            ["jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": [
+                "name": "search_transcript",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "query": "retention",
+                    "limit": 10
+                ]
+            ]],
+            // 10. export_timeline_xml (no render required!)
+            ["jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": [
+                "name": "export_timeline_xml",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "destination_dir": xmlDestDir.path,
+                    "layout": "both"
+                ]
+            ]],
+            // 11. Traversal denied on export_timeline_xml destination_dir
+            ["jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": [
+                "name": "export_timeline_xml",
+                "arguments": [
+                    "take_path": episodeURL.path,
+                    "destination_dir": "/tmp/../etc"
+                ]
+            ]],
+            // 12. Traversal denied on import_media brief_path
+            ["jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": [
+                "name": "import_media",
+                "arguments": [
+                    "media_path": episodeURL.path,
+                    "brief_path": "/tmp/../etc/passwd"
+                ]
+            ]],
+            // 13. Capture tool still denied without CATCH_CAPTURE_KEY
+            ["jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": [
+                "name": "start",
+                "arguments": [:]
+            ]]
+        ], captureKey: nil)
+
+        XCTAssertEqual(replies.count, 13)
+
+        // 1. import_media
+        let (p1, e1) = try parseToolPayload(replies[0])
+        XCTAssertFalse(e1, "\(p1)")
+        XCTAssertEqual(p1["attached_brief_path"] as? String, briefURL.path)
+
+        // 2. get_project_memory
+        let (p2, e2) = try parseToolPayload(replies[1])
+        XCTAssertFalse(e2, "\(p2)")
+        let mem2 = try XCTUnwrap(p2["memory"] as? [String: Any])
+        XCTAssertTrue((mem2["brief"] as? String)?.contains("LinkedIn") == true)
+
+        // 3. add_project_note
+        let (p3, e3) = try parseToolPayload(replies[2])
+        XCTAssertFalse(e3, "\(p3)")
+        let mem3 = try XCTUnwrap(p3["memory"] as? [String: Any])
+        XCTAssertEqual((mem3["referenceLinks"] as? [[String: Any]])?.count, 1)
+
+        // 4. get_cut_brief_questions
+        let (p4, e4) = try parseToolPayload(replies[3])
+        XCTAssertFalse(e4, "\(p4)")
+        let q4 = try XCTUnwrap(p4["questions"] as? [[String: Any]])
+        XCTAssertFalse(q4.isEmpty)
+        XCTAssertLessThanOrEqual(q4.count, 5)
+
+        // 5. missing_cut_brief payload shape
+        let (p5, e5) = try parseToolPayload(replies[4])
+        XCTAssertTrue(e5)
+        XCTAssertEqual(p5["ok"] as? Bool, false)
+        XCTAssertEqual(p5["error"] as? String, "missing_cut_brief")
+        let q5 = try XCTUnwrap(p5["questions"] as? [[String: Any]])
+        XCTAssertFalse(q5.isEmpty)
+
+        // 6. save_cut_brief
+        let (p6, e6) = try parseToolPayload(replies[5])
+        XCTAssertFalse(e6, "\(p6)")
+        let briefHash = try XCTUnwrap(p6["hash"] as? String)
+        XCTAssertEqual(briefHash.count, 64)
+
+        // 7. get_cut_brief_questions -> empty after saving brief
+        let (p7, e7) = try parseToolPayload(replies[6])
+        XCTAssertFalse(e7, "\(p7)")
+        let q7 = try XCTUnwrap(p7["questions"] as? [[String: Any]])
+        XCTAssertTrue(q7.isEmpty)
+
+        // 8. score_episode_moments -> succeeds with cutBriefHash
+        let (p8, e8) = try parseToolPayload(replies[7])
+        XCTAssertFalse(e8, "\(p8)")
+        let plan8 = try XCTUnwrap(p8["plan"] as? [String: Any])
+        XCTAssertEqual(plan8["cutBriefHash"] as? String, briefHash)
+
+        // 9. search_transcript
+        let (p9, e9) = try parseToolPayload(replies[8])
+        XCTAssertFalse(e9, "\(p9)")
+        let hits = try XCTUnwrap(p9["hits"] as? [[String: Any]])
+        XCTAssertEqual(hits.count, 2)
+        XCTAssertNotNil(hits[0]["start"] as? Double)
+        XCTAssertNotNil(hits[0]["end"] as? Double)
+        XCTAssertNotNil(hits[0]["context_before"] as? String)
+        XCTAssertNotNil(hits[0]["context_after"] as? String)
+
+        // 10. export_timeline_xml (no render required!)
+        let (p10, e10) = try parseToolPayload(replies[9])
+        XCTAssertFalse(e10, "\(p10)")
+        let xmlPath = try XCTUnwrap(p10["xml_path"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: xmlPath))
+        XCTAssertGreaterThanOrEqual((p10["approved_clip_count"] as? Int) ?? 0, 1)
+        let parsedXML = try XMLDocument(contentsOf: URL(fileURLWithPath: xmlPath), options: [])
+        XCTAssertEqual(parsedXML.rootElement()?.name, "xmeml")
+
+        // 11 & 12. Traversal denied on destination_dir and brief_path
+        let (p11, e11) = try parseToolPayload(replies[10])
+        XCTAssertTrue(e11, "Expected path traversal error for destination_dir: \(p11)")
+        let (p12, e12) = try parseToolPayload(replies[11])
+        XCTAssertTrue(e12, "Expected path traversal error for brief_path: \(p12)")
+
+        // 13. Capture tool rejected at MCP JSON-RPC level without CATCH_CAPTURE_KEY
+        XCTAssertNotNil(replies[12]["error"])
     }
 }
