@@ -4,32 +4,10 @@ import SwiftUI
 
 public final class HistoryWindowController {
     public static let shared = HistoryWindowController()
-    private var window: NSWindow?
 
+    /// Thin wrapper routing Capture History into the unified Main Library window.
     public func show() {
-        DispatchQueue.main.async {
-            if let window = self.window {
-                window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                return
-            }
-            let win = NSWindow(
-                contentRect: CGRect(x: 200, y: 180, width: 880, height: 580),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            win.minSize = NSSize(width: 680, height: 420)
-            win.title = "Capture History"
-            win.toolbarStyle = .unified
-            win.collectionBehavior.insert(.fullScreenPrimary)
-            win.setFrameAutosaveName("CatchHistoryWindow")
-            win.isReleasedWhenClosed = false
-            win.contentView = NSHostingView(rootView: HistoryWindowView())
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            self.window = win
-        }
+        CatchMainWindowController.shared.show(section: .allCaptures)
     }
 }
 

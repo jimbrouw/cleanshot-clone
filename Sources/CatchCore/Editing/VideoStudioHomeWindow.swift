@@ -6,36 +6,10 @@ import UniformTypeIdentifiers
 
 public final class VideoStudioHomeWindowController {
     public static let shared = VideoStudioHomeWindowController()
-    private var window: NSWindow?
-    private var model: VideoStudioHomeModel?
 
+    /// Thin wrapper routing Video Studio Home (`⌘⇧E`) into the unified Main Library window's Video Projects section.
     public func show() {
-        DispatchQueue.main.async {
-            if let window = self.window {
-                self.model?.refresh()
-                window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-                return
-            }
-            let model = VideoStudioHomeModel()
-            self.model = model
-            let win = NSWindow(
-                contentRect: NSRect(x: 120, y: 90, width: 1120, height: 760),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            win.minSize = NSSize(width: 940, height: 640)
-            win.title = "Catch Video Studio"
-            win.toolbarStyle = .unified
-            win.collectionBehavior.insert(.fullScreenPrimary)
-            win.setFrameAutosaveName("CatchVideoStudioHomeWindow")
-            win.isReleasedWhenClosed = false
-            win.contentView = NSHostingView(rootView: VideoStudioHomeView(model: model))
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            self.window = win
-        }
+        CatchMainWindowController.shared.show(section: .videoProjects)
     }
 }
 
@@ -229,47 +203,46 @@ public final class VideoStudioHomeModel: ObservableObject {
 
 public struct VideoStudioHomeView: View {
     @ObservedObject var model: VideoStudioHomeModel
+    public let embeddedInMainWindow: Bool
     @State private var isDropTargeted = false
     @State private var isRefDropTargeted = false
 
-    public init(model: VideoStudioHomeModel) {
+    public init(model: VideoStudioHomeModel, embeddedInMainWindow: Bool = false) {
         self.model = model
+        self.embeddedInMainWindow = embeddedInMainWindow
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                headerBanner
-                intakeGridSection
-                brandKitSection
-                recentProjectsSection
-            }
-            .padding(20)
-        }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("Import Media…", systemImage: "plus.rectangle.on.folder") {
-                    model.chooseMediaFileFromPanel()
-                }
-            }
-            ToolbarItem(placement: .automatic) {
-                Button("Record Take", systemImage: "record.circle") {
-                    ScreenRecordingStudio.shared.presentStudio(
-                        captureMode: .fullscreen,
-                        cameraMode: .separateFullResFile,
-                        exportWAVStems: true
-                    )
-                }
-                .help("Open Catch Studio Dual 4K ISO Recorder")
-            }
-            ToolbarItem(placement: .automatic) {
-                Button("Refresh", systemImage: "arrow.clockwise") {
-                    model.refresh()
-                }
+        Group {
+            if embeddedInMainWindow {
+                scrollBody
+            } else {
+                scrollBody
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button("Import Media…", systemImage: "plus.rectangle.on.folder") {
+                                model.chooseMediaFileFromPanel()
+                            }
+                        }
+                        ToolbarItem(placement: .automatic) {
+                            Button("Record Take", systemImage: "record.circle") {
+                                ScreenRecordingStudio.shared.presentStudio(
+                                    captureMode: .fullscreen,
+                                    cameraMode: .separateFullResFile,
+                                    exportWAVStems: true
+                                )
+                            }
+                            .help("Open Catch Studio Dual 4K ISO Recorder")
+                        }
+                        ToolbarItem(placement: .automatic) {
+                            Button("Refresh", systemImage: "arrow.clockwise") {
+                                model.refresh()
+                            }
+                        }
+                    }
+                    .searchable(text: $model.searchQuery, placement: .toolbar, prompt: "Filter projects or lanes")
             }
         }
-        .searchable(text: $model.searchQuery, placement: .toolbar, prompt: "Filter projects or lanes")
         .onAppear {
             model.refresh()
         }
@@ -282,6 +255,19 @@ public struct VideoStudioHomeView: View {
                 }
             }
         }
+    }
+
+    private var scrollBody: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                headerBanner
+                intakeGridSection
+                brandKitSection
+                recentProjectsSection
+            }
+            .padding(20)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     // MARK: - Header

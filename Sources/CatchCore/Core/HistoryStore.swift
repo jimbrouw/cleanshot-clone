@@ -64,6 +64,12 @@ public struct CaptureHistoryItem: Identifiable, Codable, Equatable, Sendable {
     public var byteSize: Int
     public var isClosed: Bool
     public var closedAt: Date?
+    public var isPinned: Bool
+    public var ocrText: String?
+    public var tags: [String]
+    public var sourceAppName: String?
+    public var sourceWindowTitle: String?
+    public var deletedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -76,7 +82,13 @@ public struct CaptureHistoryItem: Identifiable, Codable, Equatable, Sendable {
         height: Int,
         byteSize: Int,
         isClosed: Bool = false,
-        closedAt: Date? = nil
+        closedAt: Date? = nil,
+        isPinned: Bool = false,
+        ocrText: String? = nil,
+        tags: [String] = [],
+        sourceAppName: String? = nil,
+        sourceWindowTitle: String? = nil,
+        deletedAt: Date? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -89,13 +101,43 @@ public struct CaptureHistoryItem: Identifiable, Codable, Equatable, Sendable {
         self.byteSize = byteSize
         self.isClosed = isClosed
         self.closedAt = closedAt
+        self.isPinned = isPinned
+        self.ocrText = ocrText
+        self.tags = tags
+        self.sourceAppName = sourceAppName
+        self.sourceWindowTitle = sourceWindowTitle
+        self.deletedAt = deletedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        title = try c.decode(String.self, forKey: .title)
+        mediaType = try c.decode(CaptureMediaType.self, forKey: .mediaType)
+        filePath = try c.decode(String.self, forKey: .filePath)
+        projectPath = try c.decodeIfPresent(String.self, forKey: .projectPath)
+        width = try c.decode(Int.self, forKey: .width)
+        height = try c.decode(Int.self, forKey: .height)
+        byteSize = try c.decode(Int.self, forKey: .byteSize)
+        isClosed = try c.decodeIfPresent(Bool.self, forKey: .isClosed) ?? false
+        closedAt = try c.decodeIfPresent(Date.self, forKey: .closedAt)
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        ocrText = try c.decodeIfPresent(String.self, forKey: .ocrText)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        sourceAppName = try c.decodeIfPresent(String.self, forKey: .sourceAppName)
+        sourceWindowTitle = try c.decodeIfPresent(String.self, forKey: .sourceWindowTitle)
+        deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
     }
 }
 
 public final class HistoryStore: ObservableObject {
     public static let shared = HistoryStore()
 
+    /// Active (non-deleted) capture history items, newest first.
     @Published public private(set) var items: [CaptureHistoryItem] = []
+    /// Soft-deleted items residing in Recently Deleted, most recently deleted first.
+    @Published public private(set) var deletedItems: [CaptureHistoryItem] = []
 
     public let rootDirectory: URL
     private let dbURL: URL
@@ -207,7 +249,11 @@ public final class HistoryStore: ObservableObject {
                 ("is_pinned", "ALTER TABLE history_items ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0;"),
                 ("pin_order", "ALTER TABLE history_items ADD COLUMN pin_order INTEGER;"),
                 ("ocr_text", "ALTER TABLE history_items ADD COLUMN ocr_text TEXT;"),
-                ("text_extracted_at", "ALTER TABLE history_items ADD COLUMN text_extracted_at REAL;")
+                ("text_extracted_at", "ALTER TABLE history_items ADD COLUMN text_extracted_at REAL;"),
+                ("tags_json", "ALTER TABLE history_items ADD COLUMN tags_json TEXT;"),
+                ("source_app", "ALTER TABLE history_items ADD COLUMN source_app TEXT;"),
+                ("source_window", "ALTER TABLE history_items ADD COLUMN source_window TEXT;"),
+                ("deleted_at", "ALTER TABLE history_items ADD COLUMN deleted_at REAL;")
             ]
             for (col, ddl) in migrations where !existingCols.contains(col) {
                 var err: UnsafeMutablePointer<CChar>?
@@ -225,7 +271,9 @@ public final class HistoryStore: ObservableObject {
         mediaType: CaptureMediaType = .screenshot,
         fileExtension: String = "png",
         documentState: AnnotationDocumentState? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        sourceAppName: String? = nil,
+        sourceWindowTitle: String? = nil
     ) -> CaptureHistoryItem {
         let id = UUID()
         let itemDir = rootDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
@@ -253,7 +301,9 @@ public final class HistoryStore: ObservableObject {
             height: image.height,
             byteSize: imageData.count,
             isClosed: false,
-            closedAt: nil
+            closedAt: nil,
+            sourceAppName: sourceAppName,
+            sourceWindowTitle: sourceWindowTitle
         )
         insertOrUpdate(item)
         reload()
@@ -397,13 +447,18 @@ public final class HistoryStore: ObservableObject {
         return results
     }
 
+    private static let selectHistoryColumns = """
+        id, created_at, title, media_type, file_path, project_path, width, height, byte_size,
+        is_closed, closed_at, is_pinned, ocr_text, tags_json, source_app, source_window, deleted_at
+        """
+
     public func videoTakes(limit: Int = 50) -> [CaptureHistoryItem] {
         var loaded: [CaptureHistoryItem] = []
         queue.sync {
             let sql = """
-            SELECT id, created_at, title, media_type, file_path, project_path, width, height, byte_size, is_closed, closed_at
+            SELECT \(Self.selectHistoryColumns)
             FROM history_items
-            WHERE media_type = 'video'
+            WHERE media_type = 'video' AND deleted_at IS NULL
             ORDER BY created_at DESC
             LIMIT ?;
             """
@@ -423,8 +478,8 @@ public final class HistoryStore: ObservableObject {
     public func insertOrUpdate(_ item: CaptureHistoryItem) {
         let sql = """
         INSERT OR REPLACE INTO history_items
-        (id, created_at, title, media_type, file_path, project_path, width, height, byte_size, is_closed, closed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        (id, created_at, title, media_type, file_path, project_path, width, height, byte_size, is_closed, closed_at, is_pinned, ocr_text, tags_json, source_app, source_window, deleted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         queue.sync {
             var stmt: OpaquePointer?
@@ -451,6 +506,34 @@ public final class HistoryStore: ObservableObject {
             } else {
                 sqlite3_bind_null(stmt, 11)
             }
+            sqlite3_bind_int(stmt, 12, item.isPinned ? 1 : 0)
+            if let ocrText = item.ocrText {
+                sqlite3_bind_text(stmt, 13, ocrText, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, 13)
+            }
+            if !item.tags.isEmpty,
+               let data = try? JSONEncoder().encode(item.tags),
+               let json = String(data: data, encoding: .utf8) {
+                sqlite3_bind_text(stmt, 14, json, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, 14)
+            }
+            if let sourceApp = item.sourceAppName {
+                sqlite3_bind_text(stmt, 15, sourceApp, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, 15)
+            }
+            if let sourceWindow = item.sourceWindowTitle {
+                sqlite3_bind_text(stmt, 16, sourceWindow, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, 16)
+            }
+            if let deletedAt = item.deletedAt {
+                sqlite3_bind_double(stmt, 17, deletedAt.timeIntervalSince1970)
+            } else {
+                sqlite3_bind_null(stmt, 17)
+            }
             sqlite3_step(stmt)
         }
     }
@@ -474,9 +557,9 @@ public final class HistoryStore: ObservableObject {
         var found: CaptureHistoryItem?
         queue.sync {
             let sql = """
-            SELECT id, created_at, title, media_type, file_path, project_path, width, height, byte_size, is_closed, closed_at
+            SELECT \(Self.selectHistoryColumns)
             FROM history_items
-            WHERE is_closed = 1
+            WHERE is_closed = 1 AND deleted_at IS NULL
             ORDER BY closed_at DESC, created_at DESC
             LIMIT 1;
             """
@@ -519,6 +602,148 @@ public final class HistoryStore: ObservableObject {
             }
             sqlite3_finalize(qStmt)
         }
+        reload()
+    }
+
+    public func setPinned(_ pinned: Bool, ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        queue.sync {
+            let sql = "UPDATE history_items SET is_pinned = ? WHERE id = ?;"
+            for id in ids {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_int(stmt, 1, pinned ? 1 : 0)
+                    sqlite3_bind_text(stmt, 2, id.uuidString, -1, transient)
+                    sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+            }
+        }
+        reload()
+    }
+
+    public func togglePin(id: UUID) {
+        let currentlyPinned = items.first(where: { $0.id == id })?.isPinned ?? false
+        setPinned(!currentlyPinned, ids: [id])
+    }
+
+    public func renameItem(id: UUID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        queue.sync {
+            let sql = "UPDATE history_items SET title = ? WHERE id = ?;"
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, trimmed, -1, transient)
+                sqlite3_bind_text(stmt, 2, id.uuidString, -1, transient)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+
+            let enqueueSQL = "INSERT OR IGNORE INTO entries_search_pending (id) VALUES (?);"
+            var qStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, enqueueSQL, -1, &qStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(qStmt, 1, id.uuidString, -1, transient)
+                sqlite3_step(qStmt)
+            }
+            sqlite3_finalize(qStmt)
+        }
+        reload()
+    }
+
+    public func addTag(_ tag: String, to id: UUID) {
+        let normalized = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return }
+        guard var item = (items + deletedItems).first(where: { $0.id == id }) else { return }
+        if !item.tags.contains(where: { $0.caseInsensitiveCompare(normalized) == .orderedSame }) {
+            item.tags.append(normalized)
+            insertOrUpdate(item)
+            reload()
+        }
+    }
+
+    public func removeTag(_ tag: String, from id: UUID) {
+        guard var item = (items + deletedItems).first(where: { $0.id == id }) else { return }
+        item.tags.removeAll { $0.caseInsensitiveCompare(tag) == .orderedSame }
+        insertOrUpdate(item)
+        reload()
+    }
+
+    public func moveToRecentlyDeleted(ids: [UUID], at date: Date = Date()) {
+        guard !ids.isEmpty else { return }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let ts = date.timeIntervalSince1970
+        queue.sync {
+            let sql = "UPDATE history_items SET deleted_at = ? WHERE id = ?;"
+            for id in ids {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_double(stmt, 1, ts)
+                    sqlite3_bind_text(stmt, 2, id.uuidString, -1, transient)
+                    sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+            }
+        }
+        reload()
+    }
+
+    public func restoreFromRecentlyDeleted(ids: [UUID]) {
+        guard !ids.isEmpty else { return }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        queue.sync {
+            let sql = "UPDATE history_items SET deleted_at = NULL WHERE id = ?;"
+            for id in ids {
+                var stmt: OpaquePointer?
+                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+                    sqlite3_bind_text(stmt, 1, id.uuidString, -1, transient)
+                    sqlite3_step(stmt)
+                }
+                sqlite3_finalize(stmt)
+            }
+        }
+        reload()
+    }
+
+    public func emptyRecentlyDeleted() {
+        let ids = deletedItems.map(\.id)
+        for id in ids {
+            deleteItem(id: id)
+        }
+    }
+
+    /// Reads the transcript text for a video history item from its `.catch-edit/transcript.*.json`
+    /// or sibling `.catch-captions.json` sidecar without mutating any files.
+    public static func transcriptText(for item: CaptureHistoryItem) -> String? {
+        guard item.mediaType == .video else { return nil }
+        let fileURL = URL(fileURLWithPath: item.filePath)
+        let projectDir: URL = {
+            if let projectPath = item.projectPath, !projectPath.isEmpty {
+                return URL(fileURLWithPath: projectPath, isDirectory: true)
+            }
+            return CatchEditEngine.defaultProjectDirectory(for: fileURL)
+        }()
+
+        let transcriptCandidates = [
+            CatchEditEngine.outputTranscriptURL(in: projectDir),
+            CatchEditEngine.sourceTranscriptURL(in: projectDir)
+        ]
+        for candidate in transcriptCandidates {
+            if let data = try? Data(contentsOf: candidate),
+               let doc = try? JSONDecoder().decode(CatchTranscriptDocument.self, from: data) {
+                let words = doc.words.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !words.isEmpty { return words }
+            }
+        }
+
+        if let cues = TakeCaptions.load(for: fileURL), !cues.isEmpty {
+            let joined = cues.map(\.text).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { return joined }
+        }
+
+        return nil
     }
 
     public func pendingFoldCount() -> Int {
@@ -690,10 +915,11 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func reload() {
-        var loaded: [CaptureHistoryItem] = []
+        var loadedActive: [CaptureHistoryItem] = []
+        var loadedDeleted: [CaptureHistoryItem] = []
         queue.sync {
             let sql = """
-            SELECT id, created_at, title, media_type, file_path, project_path, width, height, byte_size, is_closed, closed_at
+            SELECT \(Self.selectHistoryColumns)
             FROM history_items
             ORDER BY created_at DESC;
             """
@@ -702,15 +928,22 @@ public final class HistoryStore: ObservableObject {
             defer { sqlite3_finalize(stmt) }
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let item = readRow(stmt) {
-                    loaded.append(item)
+                    if item.deletedAt != nil {
+                        loadedDeleted.append(item)
+                    } else {
+                        loadedActive.append(item)
+                    }
                 }
             }
         }
+        loadedDeleted.sort { ($0.deletedAt ?? $0.createdAt) > ($1.deletedAt ?? $1.createdAt) }
         if Thread.isMainThread {
-            self.items = loaded
+            self.items = loadedActive
+            self.deletedItems = loadedDeleted
         } else {
             DispatchQueue.main.async {
-                self.items = loaded
+                self.items = loadedActive
+                self.deletedItems = loadedDeleted
             }
         }
     }
@@ -739,6 +972,28 @@ public final class HistoryStore: ObservableObject {
         let closedAt: Date? = sqlite3_column_type(stmt, 10) == SQLITE_NULL
             ? nil
             : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 10))
+        let isPinned = sqlite3_column_int(stmt, 11) != 0
+        let ocrText: String? = sqlite3_column_type(stmt, 12) == SQLITE_NULL
+            ? nil
+            : String(cString: sqlite3_column_text(stmt, 12))
+        let tags: [String] = {
+            guard sqlite3_column_type(stmt, 13) != SQLITE_NULL,
+                  let cStr = sqlite3_column_text(stmt, 13),
+                  let data = String(cString: cStr).data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+                return []
+            }
+            return decoded
+        }()
+        let sourceAppName: String? = sqlite3_column_type(stmt, 14) == SQLITE_NULL
+            ? nil
+            : String(cString: sqlite3_column_text(stmt, 14))
+        let sourceWindowTitle: String? = sqlite3_column_type(stmt, 15) == SQLITE_NULL
+            ? nil
+            : String(cString: sqlite3_column_text(stmt, 15))
+        let deletedAt: Date? = sqlite3_column_type(stmt, 16) == SQLITE_NULL
+            ? nil
+            : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 16))
 
         return CaptureHistoryItem(
             id: id,
@@ -751,7 +1006,13 @@ public final class HistoryStore: ObservableObject {
             height: height,
             byteSize: byteSize,
             isClosed: isClosed,
-            closedAt: closedAt
+            closedAt: closedAt,
+            isPinned: isPinned,
+            ocrText: ocrText,
+            tags: tags,
+            sourceAppName: sourceAppName,
+            sourceWindowTitle: sourceWindowTitle,
+            deletedAt: deletedAt
         )
     }
 }

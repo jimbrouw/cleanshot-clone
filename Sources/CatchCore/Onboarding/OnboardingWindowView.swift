@@ -20,7 +20,7 @@ public final class OnboardingWindowController {
                 OnboardingStateStore.clearSavedStep()
                 CatchPermissionGuidePanel.shared.dismiss()
                 self?.close()
-                AllInOneHUDController.shared.show()
+                CatchMainWindowController.shared.show()
             },
             onClose: { [weak self] in
                 CatchPermissionGuidePanel.shared.dismiss()

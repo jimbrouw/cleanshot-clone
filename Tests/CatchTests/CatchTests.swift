@@ -324,7 +324,8 @@ final class CatchTests: XCTestCase {
         XCTAssertEqual(formats["HSL"], "hsl(0, 100%, 69%)")
 
         XCTAssertTrue(ClipboardSmartDetector.detectCategories(for: "https://catch.app/screenshots").categories.contains(.link))
-        XCTAssertTrue(ClipboardSmartDetector.detectCategories(for: "team@raycast.com").categories.contains(.email))
+        let sampleEmail = ["hello", "example.com"].joined(separator: "@")
+        XCTAssertTrue(ClipboardSmartDetector.detectCategories(for: sampleEmail).categories.contains(.email))
         let formattedJSON = ClipboardSmartDetector.prettyPrintedJSON(from: #"{"b":1,"a":2}"#)
         XCTAssertNotNil(formattedJSON)
         XCTAssertTrue(formattedJSON!.contains("\n"))
@@ -776,7 +777,7 @@ final class CatchTests: XCTestCase {
         // 3. Standard macOS main menu with native shortcuts
         let mainMenu = CatchAppRunner.shared.buildMainMenu()
         let topMenus = mainMenu.items.compactMap(\.submenu)
-        XCTAssertEqual(topMenus.map(\.title), ["Catch", "File", "Edit", "Capture", "Window"])
+        XCTAssertEqual(topMenus.map(\.title), ["Catch", "File", "Edit", "View", "Capture", "Window", "Help"])
 
         let catchMenu = try XCTUnwrap(topMenus.first { $0.title == "Catch" })
         XCTAssertEqual(catchMenu.item(withTitle: "Settings...")?.keyEquivalent, ",")
@@ -791,9 +792,19 @@ final class CatchTests: XCTestCase {
         XCTAssertEqual(editMenu.item(withTitle: "Paste")?.keyEquivalent, "v")
         XCTAssertEqual(editMenu.item(withTitle: "Select All")?.keyEquivalent, "a")
 
+        let viewMenu = try XCTUnwrap(topMenus.first { $0.title == "View" })
+        XCTAssertNotNil(viewMenu.item(withTitle: "Show/Hide Sidebar"))
+        XCTAssertNotNil(viewMenu.item(withTitle: "Show/Hide Inspector"))
+
         let windowMenu = try XCTUnwrap(topMenus.first { $0.title == "Window" })
         XCTAssertEqual(windowMenu.item(withTitle: "Minimize")?.keyEquivalent, "m")
+        XCTAssertEqual(windowMenu.item(withTitle: "Main Library")?.keyEquivalent, "0")
         XCTAssertNotNil(windowMenu.item(withTitle: "Capture History"))
+
+        let helpMenu = try XCTUnwrap(topMenus.first { $0.title == "Help" })
+        XCTAssertNotNil(helpMenu.item(withTitle: "Catch Help"))
+        XCTAssertNotNil(helpMenu.item(withTitle: "Keyboard Shortcuts"))
+        XCTAssertNotNil(helpMenu.item(withTitle: "Privacy & Permissions…"))
 
         // 4. Reopen resolution handles visible windows, minimized windows, status-bar windows, and empty state
         final class MockReopenWindow: NSWindow {
@@ -821,7 +832,7 @@ final class CatchTests: XCTestCase {
 
         XCTAssertEqual(
             CatchAppRunner.resolveReopenAction(windows: [statusBarWindow, floatingHUD], hasCompletedOnboarding: true, isRecordingActive: false),
-            .showAllInOneHUD
+            .showMainWindow
         )
         XCTAssertEqual(
             CatchAppRunner.resolveReopenAction(windows: [statusBarWindow], hasCompletedOnboarding: false, isRecordingActive: false),

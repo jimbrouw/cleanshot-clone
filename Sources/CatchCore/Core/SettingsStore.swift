@@ -113,15 +113,176 @@ public struct ColorSwatch: Codable, Equatable, Identifiable, Sendable {
 
 public enum SettingsTab: String, Codable, CaseIterable, Sendable {
     case general
+    case capture
     case wallpaper
     case shortcuts
     case quickaccess
     case recording
+    case videoStudio
+    case clipboard
     case screenshots
     case annotate
     case cloud
     case advanced
     case about
+}
+
+/// Canonical 8 toolbar-tab panes in the native macOS Settings window.
+public enum SettingsPane: String, Codable, CaseIterable, Identifiable, Sendable {
+    case general
+    case capture
+    case recording
+    case videoStudio
+    case clipboard
+    case shortcuts
+    case cloud
+    case advanced
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .general: return "General"
+        case .capture: return "Capture"
+        case .recording: return "Recording"
+        case .videoStudio: return "Video Studio"
+        case .clipboard: return "Clipboard"
+        case .shortcuts: return "Shortcuts"
+        case .cloud: return "Cloud"
+        case .advanced: return "Advanced"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .general: return "gearshape"
+        case .capture: return "camera.viewfinder"
+        case .recording: return "record.circle"
+        case .videoStudio: return "sparkles.tv"
+        case .clipboard: return "doc.on.clipboard"
+        case .shortcuts: return "command"
+        case .cloud: return "icloud"
+        case .advanced: return "slider.horizontal.3"
+        }
+    }
+
+    public init(from legacyTab: SettingsTab) {
+        switch legacyTab {
+        case .general, .about: self = .general
+        case .capture, .screenshots, .quickaccess, .wallpaper, .annotate: self = .capture
+        case .recording: self = .recording
+        case .videoStudio: self = .videoStudio
+        case .clipboard: self = .clipboard
+        case .shortcuts: self = .shortcuts
+        case .cloud: self = .cloud
+        case .advanced: self = .advanced
+        }
+    }
+
+    /// Maps every persisted `SettingsStore` key (without prefix) to the Settings pane where it is exposed.
+    public static let settingKeysByPane: [SettingsPane: [String]] = [
+        .general: [
+            "launchAtLogin",
+            "showMainWindowAtLaunch",
+            "showMenuBarIcon",
+            "hideDesktopIconsWhileCapturing",
+            "playSounds",
+            "shutterSound",
+            "exportLocationPath",
+            "afterCaptureActions",
+            "hasCompletedOnboarding"
+        ],
+        .capture: [
+            "outputFormat",
+            "convertToSRGB",
+            "scaleRetinaTo1x",
+            "add1pxBorder",
+            "defaultBackgroundPresetId",
+            "selfTimerIntervalSeconds",
+            "showCursorOnScreenshots",
+            "freezeScreenWhenCapturing",
+            "windowScreenshotBackgroundMode",
+            "windowScreenshotPadding",
+            "captureWindowShadow",
+            "crosshairMode",
+            "showMagnifier",
+            "overlayPosition",
+            "moveToActiveScreen",
+            "overlaySize",
+            "autoCloseEnabled",
+            "autoCloseAction",
+            "autoCloseIntervalSeconds",
+            "closeAfterDragging",
+            "closeAfterUploading",
+            "saveButtonBehavior",
+            "desktopWallpaperMode",
+            "customWallpaperPath",
+            "customWallpaperColorHex",
+            "updateWallpaperWhenSwitchingSpaces",
+            "inverseArrowDirection",
+            "smoothDrawing",
+            "rememberBackgroundToolOpened",
+            "drawShadowOnObjects",
+            "automaticallyExpandCanvas",
+            "annotateAlwaysOnTop",
+            "showDockIconInAnnotate",
+            "showColorNames",
+            "savedColors"
+        ],
+        .recording: [
+            "recordingShowControls",
+            "recordingRememberLastSelection",
+            "recordingFrameRate",
+            "recordingScaleRetinaTo1x",
+            "recordingRecordSystemAudio",
+            "recordingCameraID",
+            "recordingCameraShape",
+            "recordingCameraMode",
+            "recordingCameraAspectRatio",
+            "recordingExportAudioStems",
+            "recordingMicrophoneID",
+            "recordingGifFrameRate"
+        ],
+        .videoStudio: [
+            "videoEditingRuntimeOverrides"
+        ],
+        .clipboard: [
+            "clipboardHistoryEnabled",
+            "clipboardOCREnabled",
+            "clipboardRetentionDays",
+            "clipboardCopyMode"
+        ],
+        .shortcuts: [
+            "shortcuts"
+        ],
+        .cloud: [
+            "accountName",
+            "screenshotUploadQuality",
+            "askForNameAndAdvancedOptionsOnUpload",
+            "copyLinkWhenUploadStarts",
+            "showRecentlyUploadedInMenuBar"
+        ],
+        .advanced: [
+            "askForNameAfterCapture",
+            "fileNameFormat",
+            "removeIllegalCharacters",
+            "useUTCTimeZone",
+            "add2xSuffixToRetina",
+            "keepHistoryDuration",
+            "ocrLanguage",
+            "ocrKeepLineBreaks",
+            "ocrDetectLinks",
+            "allInOneRememberLastSelection",
+            "pinnedRoundedCorners",
+            "pinnedShadow",
+            "pinnedBorder",
+            "allowURLSchemeAPI"
+        ]
+    ]
+
+    public static var allExposedSettingKeys: Set<String> {
+        Set(settingKeysByPane.values.flatMap { $0 })
+    }
 }
 
 public final class SettingsStore: ObservableObject {
@@ -132,6 +293,7 @@ public final class SettingsStore: ObservableObject {
 
     // MARK: - General
     @Published public var launchAtLogin: Bool { didSet { save("launchAtLogin", launchAtLogin) } }
+    @Published public var showMainWindowAtLaunch: Bool { didSet { save("showMainWindowAtLaunch", showMainWindowAtLaunch) } }
     @Published public var showMenuBarIcon: Bool { didSet { save("showMenuBarIcon", showMenuBarIcon) } }
     @Published public var hideDesktopIconsWhileCapturing: Bool { didSet { save("hideDesktopIconsWhileCapturing", hideDesktopIconsWhileCapturing) } }
     @Published public var playSounds: Bool { didSet { save("playSounds", playSounds) } }
@@ -238,6 +400,7 @@ public final class SettingsStore: ObservableObject {
         let desktopPath = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first?.path ?? NSHomeDirectory()
 
         self.launchAtLogin = defaults.object(forKey: keyPrefix + "launchAtLogin") as? Bool ?? false
+        self.showMainWindowAtLaunch = defaults.object(forKey: keyPrefix + "showMainWindowAtLaunch") as? Bool ?? true
         self.showMenuBarIcon = defaults.object(forKey: keyPrefix + "showMenuBarIcon") as? Bool ?? true
         self.hideDesktopIconsWhileCapturing = defaults.object(forKey: keyPrefix + "hideDesktopIconsWhileCapturing") as? Bool ?? true
         self.playSounds = defaults.object(forKey: keyPrefix + "playSounds") as? Bool ?? true
@@ -361,6 +524,37 @@ public final class SettingsStore: ObservableObject {
             "captureAreaAndUpload": ShortcutBinding(key: "u", modifiers: NSEvent.ModifierFlags.command.union(.control).union(.shift).rawValue, displayString: "⌃⇧⌘U")
         ]
     }
+
+    /// All persisted setting keys managed by `SettingsStore` (without prefix).
+    public static let allSettingKeys: Set<String> = [
+        "launchAtLogin", "showMainWindowAtLaunch", "showMenuBarIcon",
+        "hideDesktopIconsWhileCapturing", "playSounds", "shutterSound",
+        "exportLocationPath", "afterCaptureActions", "shortcuts",
+        "overlayPosition", "moveToActiveScreen", "overlaySize",
+        "autoCloseEnabled", "autoCloseAction", "autoCloseIntervalSeconds",
+        "closeAfterDragging", "closeAfterUploading", "saveButtonBehavior",
+        "desktopWallpaperMode", "customWallpaperPath", "customWallpaperColorHex",
+        "updateWallpaperWhenSwitchingSpaces", "outputFormat", "convertToSRGB",
+        "scaleRetinaTo1x", "add1pxBorder", "defaultBackgroundPresetId",
+        "selfTimerIntervalSeconds", "showCursorOnScreenshots", "freezeScreenWhenCapturing",
+        "windowScreenshotBackgroundMode", "windowScreenshotPadding", "captureWindowShadow",
+        "crosshairMode", "showMagnifier", "recordingShowControls",
+        "recordingRememberLastSelection", "recordingFrameRate", "recordingScaleRetinaTo1x",
+        "recordingRecordSystemAudio", "recordingCameraID", "recordingCameraShape",
+        "recordingCameraMode", "recordingCameraAspectRatio", "recordingExportAudioStems",
+        "recordingMicrophoneID", "recordingGifFrameRate", "videoEditingRuntimeOverrides",
+        "inverseArrowDirection", "smoothDrawing", "rememberBackgroundToolOpened",
+        "drawShadowOnObjects", "automaticallyExpandCanvas", "annotateAlwaysOnTop",
+        "showDockIconInAnnotate", "showColorNames", "savedColors",
+        "accountName", "screenshotUploadQuality", "askForNameAndAdvancedOptionsOnUpload",
+        "copyLinkWhenUploadStarts", "showRecentlyUploadedInMenuBar",
+        "askForNameAfterCapture", "fileNameFormat", "removeIllegalCharacters",
+        "useUTCTimeZone", "add2xSuffixToRetina", "clipboardCopyMode",
+        "keepHistoryDuration", "ocrLanguage", "ocrKeepLineBreaks", "ocrDetectLinks",
+        "allInOneRememberLastSelection", "pinnedRoundedCorners", "pinnedShadow",
+        "pinnedBorder", "allowURLSchemeAPI", "hasCompletedOnboarding",
+        "clipboardHistoryEnabled", "clipboardOCREnabled", "clipboardRetentionDays"
+    ]
 
     private func save(_ key: String, _ value: Any?) {
         if let value {

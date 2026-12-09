@@ -16,7 +16,7 @@ public final class AllInOneHUDController {
             }
 
             let screen = CaptureEngine.shared.resolveScreen(displayIndex: displayIndex)
-            let width: CGFloat = min(1020, max(880, screen.visibleFrame.width - 32))
+            let width: CGFloat = min(1100, max(960, screen.visibleFrame.width - 32))
             let height: CGFloat = 132
             let frame = CGRect(
                 x: screen.frame.midX - width / 2,
@@ -124,6 +124,10 @@ private struct AllInOneHUDView: View {
             // Main Action Tiles + Custom Dimensions
             RaycastGlassContainer(spacing: 10) {
                 HStack(spacing: 10) {
+                    hudButton("Library", systemImage: "photo.on.rectangle.angled", shortcut: "⌘0") {
+                        onDismiss()
+                        CatchMainWindowController.shared.show()
+                    }
                     hudButton("Area", systemImage: "viewfinder", shortcut: "⌥4") {
                         onDismiss()
                         CaptureEngine.shared.captureArea()

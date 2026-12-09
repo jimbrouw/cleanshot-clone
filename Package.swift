@@ -36,6 +36,7 @@ let package = Package(
                 .linkedFramework("NaturalLanguage"),
                 .linkedFramework("SoundAnalysis"),
                 .linkedFramework("Speech"),
+                .linkedFramework("QuickLookUI"),
                 .linkedLibrary("sqlite3")
             ]
         ),

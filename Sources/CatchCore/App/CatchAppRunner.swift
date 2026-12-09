@@ -5,7 +5,7 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
-public final class CatchAppRunner: NSObject, NSApplicationDelegate {
+public final class CatchAppRunner: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     public static let shared = CatchAppRunner()
     public static let preferredActivationPolicy: NSApplication.ActivationPolicy = .regular
 
@@ -13,12 +13,13 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         case focusWindow(NSWindow)
         case deminiaturizeWindow(NSWindow)
         case showOnboarding
-        case showAllInOneHUD
+        case showMainWindow
         case keepCurrentSession
     }
 
     private var statusItem: NSStatusItem?
     private var statusMenuTrackingObserver: NSObjectProtocol?
+    private var openRecentMenu: NSMenu?
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var hotKeyHandlers: [UInt32: () -> Void] = [:]
     private var isHotKeyHandlerInstalled = false
@@ -67,7 +68,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
             guard let self else { return }
             if !SettingsStore.shared.hasCompletedOnboarding {
                 OnboardingWindowController.shared.show()
-            } else if !self.hasHandledOpenEvent {
+            } else if !self.hasHandledOpenEvent && SettingsStore.shared.showMainWindowAtLaunch {
                 var candidates = NSApp.orderedWindows
                 for window in NSApp.windows where !candidates.contains(window) {
                     candidates.append(window)
@@ -76,9 +77,9 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
                     windows: candidates,
                     hasCompletedOnboarding: true,
                     isRecordingActive: ScreenRecordingStudio.shared.state != .idle
-                ) == .showAllInOneHUD {
+                ) == .showMainWindow {
                     NSApp.activate(ignoringOtherApps: true)
-                    AllInOneHUDController.shared.show()
+                    CatchMainWindowController.shared.show()
                 }
             }
         }
@@ -109,7 +110,7 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         if isRecordingActive {
             return .keepCurrentSession
         }
-        return hasCompletedOnboarding ? .showAllInOneHUD : .showOnboarding
+        return hasCompletedOnboarding ? .showMainWindow : .showOnboarding
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -131,12 +132,40 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
         case .showOnboarding:
             OnboardingWindowController.shared.show()
-        case .showAllInOneHUD:
-            AllInOneHUDController.shared.show()
+        case .showMainWindow:
+            CatchMainWindowController.shared.show()
         case .keepCurrentSession:
             break
         }
         return true
+    }
+
+    public func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let recentProjects = ProjectStageReader.recentVideoProjects(historyStore: .shared, limit: 5)
+        return buildDockMenu(recentProjects: recentProjects)
+    }
+
+    public func buildDockMenu(recentProjects: [StudioProjectSummary]) -> NSMenu {
+        let menu = NSMenu(title: "Dock")
+        menu.addItem(makeItem("Open Catch Library", action: #selector(cmdOpenMainLibrary), key: ""))
+        menu.addItem(.separator())
+        menu.addItem(makeItem("Capture Area", action: #selector(cmdCaptureArea), key: ""))
+        menu.addItem(makeItem("Capture Fullscreen", action: #selector(cmdCaptureFullscreen), key: ""))
+        menu.addItem(makeItem("Record Studio Take…", action: #selector(cmdOpenDualISOStudio), key: ""))
+        menu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: ""))
+
+        if !recentProjects.isEmpty {
+            menu.addItem(.separator())
+            let header = NSMenuItem(title: "Recent Projects", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for project in recentProjects.prefix(5) {
+                let item = makeItem(project.title, action: #selector(cmdOpenRecentURL(_:)), key: "")
+                item.representedObject = project.sourceVideoURL
+                menu.addItem(item)
+            }
+        }
+        return menu
     }
 
     public func application(_ application: NSApplication, open urls: [URL]) {
@@ -179,6 +208,9 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         if let windowItem = mainMenu.item(withTitle: "Window") {
             app.windowsMenu = windowItem.submenu
         }
+        if let helpItem = mainMenu.item(withTitle: "Help") {
+            app.helpMenu = helpItem.submenu
+        }
     }
 
     public func buildMainMenu() -> NSMenu {
@@ -188,7 +220,6 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Catch")
         appMenu.addItem(makeResponderItem("About Catch", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), key: ""))
-        appMenu.addItem(makeItem("Onboarding & Feature Tour...", action: #selector(cmdOpenOnboarding), key: ""))
         appMenu.addItem(.separator())
         appMenu.addItem(makeItem("Settings...", action: #selector(cmdOpenSettings), key: ","))
         appMenu.addItem(.separator())
@@ -207,13 +238,19 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         // 2. File menu
         let fileMenuItem = NSMenuItem(title: "File", action: nil, keyEquivalent: "")
         let fileMenu = NSMenu(title: "File")
-        fileMenu.addItem(makeItem("Video Studio…", action: #selector(cmdOpenVideoStudio), key: "e", modifiers: [.command, .shift]))
+        fileMenu.addItem(makeItem("New Recording", action: #selector(cmdOpenLoomStudio), key: "n"))
         fileMenu.addItem(makeItem("Import Video / Episode…", action: #selector(cmdImportVideoEpisode), key: "i"))
-        fileMenu.addItem(makeItem("Import Brand Folder…", action: #selector(cmdImportBrandFolder), key: ""))
+        fileMenu.addItem(makeItem("Import Brand Folder…", action: #selector(cmdImportBrandFolder), key: "b", modifiers: [.command, .option]))
         fileMenu.addItem(.separator())
-        fileMenu.addItem(makeItem("Open in Annotate...", action: #selector(cmdOpenAnnotate), key: "o"))
-        fileMenu.addItem(makeItem("Open from Clipboard", action: #selector(cmdOpenFromClipboard), key: ""))
-        fileMenu.addItem(makeItem("Pin Screenshot...", action: #selector(cmdPinFile), key: ""))
+        fileMenu.addItem(makeItem("Open in Annotate…", action: #selector(cmdOpenAnnotate), key: "o"))
+        fileMenu.addItem(makeItem("Open from Clipboard", action: #selector(cmdOpenFromClipboard), key: "o", modifiers: [.command, .shift]))
+        fileMenu.addItem(makeItem("Pin Screenshot…", action: #selector(cmdPinFile), key: "t", modifiers: [.command, .option]))
+        let openRecentItem = NSMenuItem(title: "Open Recent", action: nil, keyEquivalent: "")
+        let recentSubmenu = NSMenu(title: "Open Recent")
+        recentSubmenu.delegate = self
+        openRecentItem.submenu = recentSubmenu
+        self.openRecentMenu = recentSubmenu
+        fileMenu.addItem(openRecentItem)
         fileMenu.addItem(.separator())
         fileMenu.addItem(makeResponderItem("Close Window", action: #selector(NSWindow.performClose(_:)), key: "w"))
         fileMenuItem.submenu = fileMenu
@@ -230,48 +267,131 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         editMenu.addItem(makeResponderItem("Paste", action: #selector(NSText.paste(_:)), key: "v"))
         editMenu.addItem(makeResponderItem("Delete", action: #selector(NSText.delete(_:)), key: ""))
         editMenu.addItem(makeResponderItem("Select All", action: #selector(NSText.selectAll(_:)), key: "a"))
+        editMenu.addItem(.separator())
+        editMenu.addItem(makeItem("Find…", action: #selector(cmdFocusSearch), key: "f"))
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // 4. Capture menu
+        // 4. View menu
+        let viewMenuItem = NSMenuItem(title: "View", action: nil, keyEquivalent: "")
+        let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(makeItem("as Grid", action: #selector(cmdViewAsGrid), key: "1"))
+        viewMenu.addItem(makeItem("as List", action: #selector(cmdViewAsList), key: "2"))
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(makeItem("Show/Hide Sidebar", action: #selector(cmdToggleSidebar), key: "s", modifiers: [.command, .control]))
+        viewMenu.addItem(makeItem("Show/Hide Inspector", action: #selector(cmdToggleInspector), key: "i", modifiers: [.command, .option]))
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(makeResponderItem("Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), key: "f", modifiers: [.command, .control]))
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        // 5. Capture menu
         let captureMenuItem = NSMenuItem(title: "Capture", action: nil, keyEquivalent: "")
         let captureMenu = NSMenu(title: "Capture")
         captureMenu.addItem(makeItem("All-In-One", action: #selector(cmdAllInOne), key: "5", modifiers: [.command, .shift]))
         captureMenu.addItem(.separator())
         captureMenu.addItem(makeItem("Capture Area", action: #selector(cmdCaptureArea), key: "4", modifiers: [.command, .shift]))
-        captureMenu.addItem(makeItem("Capture Previous Area", action: #selector(cmdCapturePreviousArea), key: ""))
+        captureMenu.addItem(makeItem("Capture Previous Area", action: #selector(cmdCapturePreviousArea), key: "p", modifiers: [.command, .shift]))
         captureMenu.addItem(makeItem("Capture Fullscreen", action: #selector(cmdCaptureFullscreen), key: "3", modifiers: [.command, .shift]))
-        captureMenu.addItem(makeItem("Capture Window", action: #selector(cmdCaptureWindow), key: ""))
-        captureMenu.addItem(makeItem("Self-Timer", action: #selector(cmdSelfTimer), key: ""))
-        captureMenu.addItem(makeItem("Scrolling Capture", action: #selector(cmdScrollingCapture), key: ""))
+        captureMenu.addItem(makeItem("Capture Window", action: #selector(cmdCaptureWindow), key: "w", modifiers: [.command, .shift, .option]))
+        captureMenu.addItem(makeItem("Self-Timer", action: #selector(cmdSelfTimer), key: "6", modifiers: [.command, .shift]))
+        captureMenu.addItem(makeItem("Scrolling Capture", action: #selector(cmdScrollingCapture), key: "s", modifiers: [.command, .shift, .option]))
         captureMenu.addItem(.separator())
-        captureMenu.addItem(makeItem("Catch Studio — Screen + Loom Bubble...", action: #selector(cmdOpenLoomStudio), key: ""))
-        captureMenu.addItem(makeItem("Catch Studio — Dual 4K ISO...", action: #selector(cmdOpenDualISOStudio), key: ""))
-        captureMenu.addItem(makeItem("Catch Studio — Podcast Camera...", action: #selector(cmdOpenPodcastCameraStudio), key: ""))
-        captureMenu.addItem(makeItem("Toggle Teleprompter", action: #selector(cmdToggleTeleprompter), key: ""))
-        captureMenu.addItem(makeItem("Toggle Camera Bubble", action: #selector(cmdToggleCameraBubble), key: ""))
+        captureMenu.addItem(makeItem("Catch Studio — Screen + Loom Bubble…", action: #selector(cmdOpenLoomStudio), key: "l", modifiers: [.command, .shift, .option]))
+        captureMenu.addItem(makeItem("Catch Studio — Dual 4K ISO…", action: #selector(cmdOpenDualISOStudio), key: "k", modifiers: [.command, .shift, .option]))
+        captureMenu.addItem(makeItem("Catch Studio — Podcast Camera…", action: #selector(cmdOpenPodcastCameraStudio), key: "p", modifiers: [.command, .shift, .option]))
+        captureMenu.addItem(makeItem("Toggle Teleprompter", action: #selector(cmdToggleTeleprompter), key: "t", modifiers: [.command, .shift, .option]))
+        captureMenu.addItem(makeItem("Toggle Camera Bubble", action: #selector(cmdToggleCameraBubble), key: "b", modifiers: [.command, .shift, .option]))
         captureMenu.addItem(.separator())
         captureMenu.addItem(makeItem("Capture Text (OCR)", action: #selector(cmdCaptureText), key: "2", modifiers: [.command, .shift]))
-        captureMenu.addItem(makeItem("Read Aloud (Screenshot)", action: #selector(cmdReadAloud), key: ""))
+        captureMenu.addItem(makeItem("Read Aloud (Screenshot)", action: #selector(cmdReadAloud), key: "r", modifiers: [.command, .shift, .option]))
         captureMenuItem.submenu = captureMenu
         mainMenu.addItem(captureMenuItem)
 
-        // 5. Window menu
+        // 6. Window menu
         let windowMenuItem = NSMenuItem(title: "Window", action: nil, keyEquivalent: "")
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(makeResponderItem("Minimize", action: #selector(NSWindow.performMiniaturize(_:)), key: "m"))
         windowMenu.addItem(makeResponderItem("Zoom", action: #selector(NSWindow.performZoom(_:)), key: ""))
         windowMenu.addItem(.separator())
+        windowMenu.addItem(makeItem("Main Library", action: #selector(cmdOpenMainLibrary), key: "0"))
         windowMenu.addItem(makeItem("Video Studio", action: #selector(cmdOpenVideoStudio), key: "e", modifiers: [.command, .shift]))
-        windowMenu.addItem(makeItem("Capture History", action: #selector(cmdOpenHistory), key: ""))
-        windowMenu.addItem(makeItem("Clipboard History", action: #selector(cmdOpenClipboardHistory), key: ""))
-        windowMenu.addItem(makeItem("Restore Last Capture", action: #selector(cmdRestoreLast), key: ""))
+        windowMenu.addItem(makeItem("Capture History", action: #selector(cmdOpenHistory), key: "h", modifiers: [.command, .shift, .option]))
+        windowMenu.addItem(makeItem("Clipboard History", action: #selector(cmdOpenClipboardHistory), key: "v", modifiers: [.command, .shift, .option]))
+        windowMenu.addItem(makeItem("Restore Last Capture", action: #selector(cmdRestoreLast), key: "z", modifiers: [.command, .shift, .option]))
         windowMenu.addItem(.separator())
         windowMenu.addItem(makeResponderItem("Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), key: ""))
         windowMenuItem.submenu = windowMenu
         mainMenu.addItem(windowMenuItem)
 
+        // 7. Help menu
+        let helpMenuItem = NSMenuItem(title: "Help", action: nil, keyEquivalent: "")
+        let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(makeItem("Catch Help", action: #selector(cmdOpenHelp), key: "?"))
+        helpMenu.addItem(makeItem("Keyboard Shortcuts", action: #selector(cmdOpenKeyboardShortcuts), key: "/", modifiers: [.command, .option]))
+        helpMenu.addItem(makeItem("Onboarding & Feature Tour…", action: #selector(cmdOpenOnboarding), key: "o", modifiers: [.command, .option]))
+        helpMenu.addItem(.separator())
+        helpMenu.addItem(makeItem("Privacy & Permissions…", action: #selector(cmdOpenPrivacyPermissions), key: "p", modifiers: [.command, .option]))
+        helpMenuItem.submenu = helpMenu
+        mainMenu.addItem(helpMenuItem)
+
         return mainMenu
+    }
+
+    public func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(cmdViewAsGrid):
+            let available = MainActor.assumeIsolated {
+                CatchMainWindowController.shared.isMainWindowVisible
+                    && CatchMainWindowController.shared.state.selectedSection.isLibrarySection
+            }
+            menuItem.state = MainActor.assumeIsolated {
+                CatchMainWindowController.shared.state.viewMode == .grid ? .on : .off
+            }
+            return available
+        case #selector(cmdViewAsList):
+            let available = MainActor.assumeIsolated {
+                CatchMainWindowController.shared.isMainWindowVisible
+                    && CatchMainWindowController.shared.state.selectedSection.isLibrarySection
+            }
+            menuItem.state = MainActor.assumeIsolated {
+                CatchMainWindowController.shared.state.viewMode == .list ? .on : .off
+            }
+            return available
+        case #selector(cmdToggleSidebar):
+            let visible = CatchMainWindowController.shared.isMainWindowVisible
+            let collapsed = MainActor.assumeIsolated { CatchMainWindowController.shared.state.isSidebarCollapsed }
+            menuItem.title = collapsed ? "Show Sidebar" : "Hide Sidebar"
+            return visible
+        case #selector(cmdToggleInspector):
+            let visible = CatchMainWindowController.shared.isMainWindowVisible
+            let inspectorOn = MainActor.assumeIsolated { CatchMainWindowController.shared.state.isInspectorVisible }
+            menuItem.title = inspectorOn ? "Hide Inspector" : "Show Inspector"
+            return visible
+        case #selector(cmdFocusSearch):
+            return CatchMainWindowController.shared.isMainWindowVisible
+        case #selector(cmdOpenClipboardHistory):
+            return SettingsStore.shared.clipboardHistoryEnabled
+        default:
+            return true
+        }
+    }
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === openRecentMenu else { return }
+        menu.removeAllItems()
+        let recentItems = Array(HistoryStore.shared.items.prefix(10))
+        if recentItems.isEmpty {
+            let empty = NSMenuItem(title: "No Recent Captures", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+        for item in recentItems {
+            let mi = makeItem(item.title, action: #selector(cmdOpenRecentURL(_:)), key: "")
+            mi.representedObject = URL(fileURLWithPath: item.filePath)
+            menu.addItem(mi)
+        }
     }
 
     public func setupMenuBar() {
@@ -298,17 +418,17 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
         mark?.isTemplate = true
         mark?.accessibilityDescription = "Catch"
         item.button?.image = mark ?? NSImage(systemSymbolName: "camera.viewfinder", accessibilityDescription: "Catch")
-        item.menu = buildMenu()
+        item.menu = buildStatusMenu()
         self.statusItem = item
     }
 
-    private func buildMenu() -> NSMenu {
+    public func buildStatusMenu() -> NSMenu {
         if let observer = statusMenuTrackingObserver {
             NotificationCenter.default.removeObserver(observer)
             statusMenuTrackingObserver = nil
         }
         let menu = NSMenu()
-        menu.addItem(makeItem("Onboarding & Feature Tour...", action: #selector(cmdOpenOnboarding), key: ""))
+        menu.addItem(makeItem("Open Catch Library", action: #selector(cmdOpenMainLibrary), key: "0"))
         menu.addItem(.separator())
         menu.addItem(makeItem("All-In-One", action: #selector(cmdAllInOne), key: "5"))
         menu.addItem(.separator())
@@ -406,8 +526,9 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
             ReadAloudService.shared.captureAndReadAloud()
         }
     }
+    @objc private func cmdOpenMainLibrary() { CatchMainWindowController.shared.show() }
     @objc private func cmdOpenAnnotate() { openFileForAnnotate() }
-    @objc private func cmdOpenVideoStudio() { VideoStudioHomeWindowController.shared.show() }
+    @objc private func cmdOpenVideoStudio() { CatchMainWindowController.shared.show(section: .videoProjects) }
     @objc private func cmdImportVideoEpisode() { importVideoEpisodeFromPanel() }
     @objc private func cmdImportBrandFolder() { importBrandFolderFromPanel() }
     @objc private func cmdOpenFromClipboard() { AnnotateWindowController.openFromClipboard() }
@@ -415,12 +536,48 @@ public final class CatchAppRunner: NSObject, NSApplicationDelegate {
     @objc private func cmdUnlockPinned() { PinnedScreenshotController.shared.unlockAll() }
     @objc private func cmdOpenClipboardHistory() { ClipboardWindowController.shared.show() }
     @objc private func cmdPasteSequential() { _ = ClipboardHistoryStore.shared.pasteNextSequential() }
-    @objc private func cmdOpenHistory() { HistoryWindowController.shared.show() }
+    @objc private func cmdOpenHistory() { CatchMainWindowController.shared.show(section: .allCaptures) }
     @objc private func cmdRestoreLast() { QuickAccessOverlayManager.shared.restoreRecentlyClosed() }
     @objc private func cmdToggleDesktopIcons() { DesktopIconsManager.shared.toggleDesktopIcons() }
     @objc private func cmdToggleQuickAccess() { QuickAccessOverlayManager.shared.toggleTemporarilyHide() }
     @objc private func cmdOpenOnboarding() { OnboardingWindowController.shared.show() }
     @objc private func cmdOpenSettings() { SettingsWindowController.shared.show() }
+    @objc private func cmdViewAsGrid() {
+        MainActor.assumeIsolated { CatchMainWindowController.shared.setViewMode(.grid) }
+    }
+    @objc private func cmdViewAsList() {
+        MainActor.assumeIsolated { CatchMainWindowController.shared.setViewMode(.list) }
+    }
+    @objc private func cmdToggleSidebar() {
+        MainActor.assumeIsolated { CatchMainWindowController.shared.toggleSidebar() }
+    }
+    @objc private func cmdToggleInspector() {
+        MainActor.assumeIsolated { CatchMainWindowController.shared.toggleInspector() }
+    }
+    @objc private func cmdFocusSearch() {
+        MainActor.assumeIsolated { CatchMainWindowController.shared.focusSearchField() }
+    }
+    @objc private func cmdOpenHelp() {
+        OnboardingWindowController.shared.show()
+    }
+    @objc private func cmdOpenKeyboardShortcuts() {
+        SettingsWindowController.shared.show(pane: .shortcuts)
+    }
+    @objc private func cmdOpenPrivacyPermissions() {
+        SystemPermissionsManager.shared.refreshStatus()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    @objc private func cmdOpenRecentURL(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL,
+              FileManager.default.fileExists(atPath: url.path) else { return }
+        if ExternalMediaImporter.supportedExtensions.contains(url.pathExtension.lowercased()) {
+            TakeReviewWindowController.shared.show(url: url)
+        } else {
+            AnnotateWindowController.openFile(url: url)
+        }
+    }
     @objc private func cmdQuit() { NSApp.terminate(nil) }
 
     public func openFileForAnnotate() {
