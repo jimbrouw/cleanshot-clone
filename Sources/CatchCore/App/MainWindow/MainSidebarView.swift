@@ -14,26 +14,32 @@ public struct MainSidebarView: View {
         self._settings = ObservedObject(wrappedValue: state.settings)
     }
 
-    public var body: some View {
-        List(selection: Binding(
+    private var selectionBinding: Binding<MainSidebarSection?> {
+        Binding(
             get: { state.selectedSection },
             set: { newValue in
                 if let newValue {
                     state.selectedSection = newValue
                 }
             }
-        )) {
+        )
+    }
+
+    public var body: some View {
+        List(selection: selectionBinding) {
             Section(isExpanded: $state.isLibraryGroupExpanded) {
-                ForEach(MainSidebarSection.librarySections) { section in
+                ForEach(MainSidebarSection.librarySections, id: \.self) { section in
                     sidebarRow(for: section)
+                        .tag(section)
                 }
             } header: {
                 Text("Library")
             }
 
             Section(isExpanded: $state.isStudioGroupExpanded) {
-                ForEach(MainSidebarSection.studioSections) { section in
+                ForEach(MainSidebarSection.studioSections, id: \.self) { section in
                     sidebarRow(for: section)
+                        .tag(section)
                 }
             } header: {
                 Text("Studio")
@@ -42,6 +48,7 @@ public struct MainSidebarView: View {
             if settings.clipboardHistoryEnabled {
                 Section(isExpanded: $state.isClipboardGroupExpanded) {
                     sidebarRow(for: .clipboard)
+                        .tag(MainSidebarSection.clipboard)
                 } header: {
                     Text("Clipboard")
                 }
@@ -58,9 +65,10 @@ public struct MainSidebarView: View {
         let isDropTarget = hoveredDropSection == section
 
         return Label(section.title, systemImage: section.systemImage)
-            .tag(section)
             .badge(section.isLibrarySection ? count : (count > 0 ? count : 0))
-            .padding(.vertical, 1)
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color.accentColor, lineWidth: isDropTarget ? 1.5 : 0)
