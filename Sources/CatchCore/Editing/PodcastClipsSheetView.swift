@@ -71,19 +71,33 @@ public final class PodcastClipsSheetModel: ObservableObject {
             editEngine: editEngine,
             brandKitStore: brandKitStore
         )
-        self.auditionPlayer = AVPlayer(url: primaryVideoURL)
+        self.auditionPlayer = AVPlayer()
+        let assetURL = primaryVideoURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let item = AVPlayerItem(url: assetURL)
+            await MainActor.run {
+                self?.auditionPlayer.replaceCurrentItem(with: item)
+            }
+        }
 
         timeObserver = auditionPlayer.addPeriodicTimeObserver(
-            forInterval: CMTime(seconds: 0.05, preferredTimescale: 600),
+            forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
             queue: .main
         ) { [weak self] time in
             let sec = time.seconds
             Task { @MainActor [weak self] in
                 guard let self, sec.isFinite else { return }
-                self.auditionPlayhead = max(0, sec)
-                self.isAuditionPlaying = (self.auditionPlayer.timeControlStatus == .playing)
-                if let stopAt = self.activeAuditionEnd, sec >= stopAt, self.auditionPlayer.timeControlStatus == .playing {
+                let playing = (self.auditionPlayer.timeControlStatus == .playing)
+                if self.isAuditionPlaying != playing {
+                    self.isAuditionPlaying = playing
+                }
+                let clamped = max(0, sec)
+                if playing && abs(self.auditionPlayhead - clamped) >= 0.04 {
+                    self.auditionPlayhead = clamped
+                }
+                if let stopAt = self.activeAuditionEnd, sec >= stopAt, playing {
                     self.auditionPlayer.pause()
+                    self.auditionPlayhead = stopAt
                     self.isAuditionPlaying = false
                 }
             }
@@ -134,7 +148,14 @@ public final class PodcastClipsSheetModel: ObservableObject {
         max(0, (clip.snappedStart + clip.snappedEnd) * 0.5)
     }
 
+    private func ensurePlayerItemLoaded() {
+        if auditionPlayer.currentItem == nil {
+            auditionPlayer.replaceCurrentItem(with: AVPlayerItem(url: primaryVideoURL))
+        }
+    }
+
     public func selectAndAuditionClip(_ clip: ClipCandidate, autoPlay: Bool = true) {
+        ensurePlayerItemLoaded()
         selectedClipID = clip.id
         activeAuditionEnd = clip.snappedEnd
         let target = CMTime(seconds: max(0, clip.snappedStart), preferredTimescale: 600)
@@ -148,6 +169,7 @@ public final class PodcastClipsSheetModel: ObservableObject {
     }
 
     public func playBoundarySeam(for clip: ClipCandidate, checkOutBoundary: Bool = false) {
+        ensurePlayerItemLoaded()
         selectedClipID = clip.id
         let range = Self.boundaryAuditionRange(for: clip, leadInSeconds: 2.0, checkOutBoundary: checkOutBoundary)
         activeAuditionEnd = range.end
@@ -672,15 +694,84 @@ public final class PodcastClipsSheetModel: ObservableObject {
     }
 }
 
-// MARK: - Split-Layout Visual Audition & Crop Curation Sheet
+// MARK: - Standalone Resizable Window Controller (Prevents Modal Sheet / NSSplitView Lockups)
+
+public final class PodcastClipsWindowController: NSObject, NSWindowDelegate {
+    public static let shared = PodcastClipsWindowController()
+    private var windows: [String: NSWindow] = [:]
+
+    public func show(
+        primaryVideoURL: URL,
+        editEngine: CatchEditEngine = CatchEditEngine(),
+        brandKitStore: BrandKitStore = .shared,
+        initialBrandKitSlug: String? = nil
+    ) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                let key = primaryVideoURL.standardizedFileURL.path
+                if let existing = self.windows[key] {
+                    if existing.isMiniaturized {
+                        existing.deminiaturize(nil)
+                    }
+                    existing.makeKeyAndOrderFront(nil)
+                    NSApp.activate(ignoringOtherApps: true)
+                    return
+                }
+
+                let model = PodcastClipsSheetModel(
+                    primaryVideoURL: primaryVideoURL,
+                    editEngine: editEngine,
+                    brandKitStore: brandKitStore,
+                    initialBrandKitSlug: initialBrandKitSlug
+                )
+                let win = NSWindow(
+                    contentRect: NSRect(x: 110, y: 80, width: 1120, height: 760),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                win.minSize = NSSize(width: 960, height: 640)
+                win.title = "Podcast → 9:16 Clips Studio — \(primaryVideoURL.lastPathComponent)"
+                win.toolbarStyle = .unified
+                win.collectionBehavior.insert(.fullScreenPrimary)
+                win.isReleasedWhenClosed = false
+                win.delegate = self
+
+                let rootView = PodcastClipsSheetView(model: model, onClose: { [weak win] in
+                    win?.close()
+                })
+                win.contentViewController = NSHostingController(rootView: rootView)
+                if !win.setFrameUsingName("CatchPodcastClipsWindow") {
+                    win.center()
+                }
+                win.setFrameAutosaveName("CatchPodcastClipsWindow")
+
+                self.windows[key] = win
+                win.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow else { return }
+        for (key, win) in windows where win === closing {
+            windows.removeValue(forKey: key)
+        }
+    }
+}
+
+// MARK: - Split-Layout Visual Audition & Crop Curation View
 
 public struct PodcastClipsSheetView: View {
     @ObservedObject var model: PodcastClipsSheetModel
+    public var onClose: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
     @State private var inspectedStillPath: String?
 
-    public init(model: PodcastClipsSheetModel) {
+    public init(model: PodcastClipsSheetModel, onClose: (() -> Void)? = nil) {
         self.model = model
+        self.onClose = onClose
     }
 
     public var body: some View {
@@ -709,16 +800,18 @@ public struct PodcastClipsSheetView: View {
                 )
             }
 
-            HSplitView {
+            HStack(alignment: .top, spacing: 12) {
                 // Left Pane: Scored Candidate Clips
                 clipCandidatesSection
-                    .frame(minWidth: 440, idealWidth: 520, maxWidth: .infinity)
+                    .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
+
+                Divider()
 
                 // Right Pane: Inline Clip Audition Player + Visual 9:16 Crop Cards + Inline Hook Title
                 clipAuditionInspectorPane
-                    .frame(minWidth: 430, idealWidth: 490, maxWidth: .infinity)
+                    .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(minHeight: 360)
+            .frame(minHeight: 340, maxHeight: .infinity)
 
             if let summary = model.renderSummary, !summary.outcomes.isEmpty {
                 renderedOutcomesSection(summary)
@@ -726,7 +819,7 @@ public struct PodcastClipsSheetView: View {
             footerBar
         }
         .padding(18)
-        .frame(minWidth: 1080, minHeight: 720)
+        .frame(minWidth: 960, minHeight: 640)
         .onDisappear {
             model.stopAuditionPlayback()
         }
@@ -780,7 +873,11 @@ public struct PodcastClipsSheetView: View {
             Spacer()
             Button("Close") {
                 model.stopAuditionPlayback()
-                dismiss()
+                if let onClose {
+                    onClose()
+                } else {
+                    dismiss()
+                }
             }
             .keyboardShortcut(.cancelAction)
         }

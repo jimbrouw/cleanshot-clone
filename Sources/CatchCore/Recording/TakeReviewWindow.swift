@@ -54,7 +54,7 @@ public final class TakeReviewWindowController {
             window.collectionBehavior.insert(.fullScreenPrimary)
             window.setFrameAutosaveName("CatchTakeReviewStudioWindow")
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: TakeReviewStudioWorkspaceView(model: model, hostWindow: window))
+            window.contentViewController = NSHostingController(rootView: TakeReviewStudioWorkspaceView(model: model, hostWindow: window))
             self.windows.removeAll { !$0.isVisible }
             self.windows.append(window)
             window.makeKeyAndOrderFront(nil)

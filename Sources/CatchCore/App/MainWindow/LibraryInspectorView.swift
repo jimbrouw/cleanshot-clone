@@ -416,7 +416,11 @@ public struct LibraryInspectorView: View {
                     $0.sourceVideoURL.standardizedFileURL.path == videoURL.standardizedFileURL.path
                 }) {
                     Button {
-                        state.podcastClipsTarget = match
+                        PodcastClipsWindowController.shared.show(
+                            primaryVideoURL: match.sourceVideoURL,
+                            brandKitStore: state.brandKitStore,
+                            initialBrandKitSlug: match.brandKitID
+                        )
                     } label: {
                         Label("Podcast Clips", systemImage: "scissors")
                             .frame(maxWidth: .infinity)

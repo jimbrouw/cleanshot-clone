@@ -563,8 +563,12 @@ public struct LibraryGridView: View {
                                     .font(.headline)
                                     .lineLimit(1)
                                 HStack {
-                                    Button("Open Clips Sheet") {
-                                        state.podcastClipsTarget = project
+                                    Button("Open Clips Studio") {
+                                        PodcastClipsWindowController.shared.show(
+                                            primaryVideoURL: project.sourceVideoURL,
+                                            brandKitStore: state.brandKitStore,
+                                            initialBrandKitSlug: project.brandKitID
+                                        )
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.small)

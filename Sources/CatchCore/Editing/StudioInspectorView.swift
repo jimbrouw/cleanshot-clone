@@ -208,14 +208,12 @@ struct StudioInspectorView: View {
     }
 
     private func openPodcastClipsSheet() {
-        let sheetModel = PodcastClipsSheetModel(
+        PodcastClipsWindowController.shared.show(
             primaryVideoURL: controller.bundle.primaryVideoURL,
             editEngine: controller.engine,
             brandKitStore: .shared,
             initialBrandKitSlug: controller.selectedBrandKitSlug.isEmpty ? nil : controller.selectedBrandKitSlug
         )
-        podcastClipsModel = sheetModel
-        showingPodcastClipsSheet = true
     }
 
     private func chooseBrandFolder() {

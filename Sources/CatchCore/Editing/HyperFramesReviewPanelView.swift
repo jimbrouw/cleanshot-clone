@@ -398,14 +398,12 @@ struct HyperFramesReviewPanelView: View {
             Spacer()
 
             Button {
-                let model = PodcastClipsSheetModel(
+                PodcastClipsWindowController.shared.show(
                     primaryVideoURL: controller.bundle.primaryVideoURL,
                     editEngine: controller.engine,
                     brandKitStore: .shared,
                     initialBrandKitSlug: selectedBrandKitSlug.isEmpty ? nil : selectedBrandKitSlug
                 )
-                podcastClipsModel = model
-                showingPodcastClipsSheet = true
             } label: {
                 Label("Podcast → 9:16 Clips", systemImage: "film.stack")
             }
