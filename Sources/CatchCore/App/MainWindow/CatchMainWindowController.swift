@@ -194,7 +194,7 @@ public final class CatchMainWindowState: ObservableObject {
     public let studioHomeModel: VideoStudioHomeModel
 
     private var deletedUndoStack: [[UUID]] = []
-    private var transcriptCache: [String: (mtime: TimeInterval, text: String)] = [:]
+    private var transcriptCache: [String: (signature: String, text: String)] = [:]
     private var cancellables: Set<AnyCancellable> = []
 
     public init(
@@ -443,14 +443,24 @@ public final class CatchMainWindowState: ObservableObject {
 
     public func cachedTranscriptText(for item: CaptureHistoryItem) -> String? {
         guard item.mediaType == .video else { return nil }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: item.filePath)
-        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        if let cached = transcriptCache[item.filePath], abs(cached.mtime - mtime) < 0.001 {
+        // Raw media is never modified, so key the cache on the transcript/caption sidecars that
+        // `HistoryStore.transcriptText` actually reads (and on the project the item points at).
+        let signature = HistoryStore.transcriptSourceSignature(for: item)
+        if let cached = transcriptCache[item.filePath], cached.signature == signature {
             return cached.text.isEmpty ? nil : cached.text
         }
         let text = HistoryStore.transcriptText(for: item) ?? ""
-        transcriptCache[item.filePath] = (mtime, text)
+        transcriptCache[item.filePath] = (signature, text)
         return text.isEmpty ? nil : text
+    }
+
+    /// Drops cached transcript text, e.g. after a transcript is attached or a version is selected.
+    public func invalidateTranscriptCache(for filePath: String? = nil) {
+        if let filePath {
+            transcriptCache.removeValue(forKey: filePath)
+        } else {
+            transcriptCache.removeAll()
+        }
     }
 
     // MARK: - Selection & Keyboard Navigation
@@ -572,21 +582,29 @@ public final class CatchMainWindowState: ObservableObject {
 
     @discardableResult
     public func undoLastDelete() -> Bool {
-        guard let lastBatch = deletedUndoStack.popLast(), !lastBatch.isEmpty else {
-            return false
+        // Skip batches whose rows were purged or pruned since they were deleted.
+        while let lastBatch = deletedUndoStack.popLast() {
+            guard !lastBatch.isEmpty else { continue }
+            let restored = historyStore.restoreFromRecentlyDeleted(ids: lastBatch)
+            guard !restored.isEmpty else { continue }
+            let restoredSet = Set(restored)
+            selectedItemIDs = restoredSet
+            selectionAnchorID = lastBatch.first { restoredSet.contains($0) }
+            let missing = lastBatch.count - restored.count
+            statusBannerMessage = missing > 0
+                ? "Restored \(restored.count) item(s); \(missing) had already been permanently removed"
+                : "Restored \(restored.count) item(s)"
+            return true
         }
-        historyStore.restoreFromRecentlyDeleted(ids: lastBatch)
-        selectedItemIDs = Set(lastBatch)
-        selectionAnchorID = lastBatch.first
-        statusBannerMessage = "Restored \(lastBatch.count) item(s)"
-        return true
+        statusBannerMessage = "Nothing to undo — the deleted item(s) were permanently removed"
+        return false
     }
 
     public func restoreFromRecentlyDeleted(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
-        historyStore.restoreFromRecentlyDeleted(ids: ids)
+        let restored = historyStore.restoreFromRecentlyDeleted(ids: ids)
         selectedItemIDs.subtract(ids)
-        statusBannerMessage = "Restored \(ids.count) item(s)"
+        statusBannerMessage = "Restored \(restored.count) item(s)"
     }
 
     public func permanentlyDelete(_ ids: [UUID]) {

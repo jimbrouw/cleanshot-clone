@@ -221,7 +221,7 @@ public enum ExternalMediaImporter {
             let engine = CatchEditEngine(runtime: runtime, executor: executor)
             let (state, _) = try engine.initEditProject(
                 takeURL: validatedURL,
-                fps: probe.fps ?? 30.0,
+                fps: nil, // resolved from the source stream (exact NTSC rationals preserved)
                 width: probe.width,
                 height: probe.height,
                 name: resolvedTitle
@@ -276,7 +276,7 @@ public enum ExternalMediaImporter {
                 let engine = CatchEditEngine(runtime: runtime, executor: executor)
                 let (state, _) = try engine.initEditProject(
                     takeURL: validatedURL,
-                    fps: probe.fps ?? 30.0,
+                    fps: nil, // resolved from the source stream (exact NTSC rationals preserved)
                     width: probe.width,
                     height: probe.height,
                     name: resolvedTitle

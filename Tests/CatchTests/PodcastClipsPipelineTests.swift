@@ -1095,3 +1095,188 @@ final class PodcastClipsPipelineTests: XCTestCase {
         }
     }
 }
+
+// MARK: - QA Audit 2026-12-11 Regressions (P1-2, P1-6, P2-5, P2-7)
+
+extension PodcastClipsPipelineTests {
+    /// whisper.cpp `-ojf` output for 22 s of digital silence: the `[BLANK_AUDIO]` marker split into tokens.
+    private static func whisperSilenceJSON(extraSpeech: Bool = false) -> Data {
+        var segments: [[String: Any]] = [[
+            "text": " [BLANK_AUDIO]",
+            "offsets": ["from": 0, "to": 10100],
+            "tokens": [
+                ["text": "[_BEG_]", "offsets": ["from": 0, "to": 0]],
+                ["text": " [", "offsets": ["from": 0, "to": 900]],
+                ["text": "BL", "offsets": ["from": 900, "to": 2500]],
+                ["text": "ANK", "offsets": ["from": 2500, "to": 4100]],
+                ["text": "_", "offsets": ["from": 4100, "to": 5600]],
+                ["text": "AUD", "offsets": ["from": 5600, "to": 7300]],
+                ["text": "IO", "offsets": ["from": 7300, "to": 8900]],
+                ["text": "]", "offsets": ["from": 8900, "to": 10100]]
+            ]
+        ]]
+        if extraSpeech {
+            segments.append([
+                "text": " Welcome back to the show (laughs) everyone.",
+                "offsets": ["from": 10100, "to": 13000],
+                "tokens": [
+                    ["text": " Welcome", "offsets": ["from": 10100, "to": 10600]],
+                    ["text": " back", "offsets": ["from": 10600, "to": 11000]],
+                    ["text": " to", "offsets": ["from": 11000, "to": 11200]],
+                    ["text": " the", "offsets": ["from": 11200, "to": 11400]],
+                    ["text": " show", "offsets": ["from": 11400, "to": 11900]],
+                    ["text": " (", "offsets": ["from": 11900, "to": 12000]],
+                    ["text": "laughs", "offsets": ["from": 12000, "to": 12400]],
+                    ["text": ")", "offsets": ["from": 12400, "to": 12500]],
+                    ["text": " everyone", "offsets": ["from": 12500, "to": 12900]],
+                    ["text": ".", "offsets": ["from": 12900, "to": 13000]]
+                ]
+            ])
+        }
+        return try! JSONSerialization.data(withJSONObject: ["transcription": segments])
+    }
+
+    func testSilentWhisperTranscriptYieldsNoCandidatesAndSpeechIsStillScored() async throws {
+        // Parser: a silence-only whisper.cpp response produces no words at all.
+        XCTAssertNil(CatchEditEngine.parseWhisperWords(from: Self.whisperSilenceJSON()))
+        // Mixed: the marker (and the parenthesised annotation) are dropped, speech survives.
+        let mixed = try XCTUnwrap(CatchEditEngine.parseWhisperWords(from: Self.whisperSilenceJSON(extraSpeech: true)))
+        let text = mixed.map(\.text).joined(separator: " ")
+        XCTAssertTrue(text.contains("Welcome"))
+        XCTAssertTrue(text.contains("everyone"))
+        XCTAssertFalse(text.contains("BL"))
+        XCTAssertFalse(text.contains("laughs"))
+
+        let root = try QAAuditFixtures.makeTempDir("silent-episode")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let episode = root.appendingPathComponent("Silent Episode.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: episode, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 30)
+        let engine = CatchEditEngine()
+        let (state, _) = try engine.initEditProject(takeURL: episode)
+        let dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+        var s = state
+        s.sourceDuration = 22.0
+        try engine.saveState(s, in: dir)
+
+        // A transcript saved by an older build still contains the split marker fragments.
+        let fragments = ["[", "BL", "ANK", "_", "AUD", "IO", "]"].enumerated().map { idx, t in
+            TranscriptWord(text: t, start: Double(idx) * 1.4, end: Double(idx) * 1.4 + 1.3)
+        }
+        try QAAuditFixtures.writeTranscript(words: fragments, source: episode, projectDir: dir)
+
+        let pipeline = ClipPipelineEngine(editEngine: engine)
+        XCTAssertThrowsError(try pipeline.scoreMoments(projectDir: dir, minDuration: 20, maxDuration: 65, skipBrief: true)) { error in
+            guard case ClipPipelineError.noSpeechDetected(let message) = error else {
+                return XCTFail("Expected noSpeechDetected, got \(error)")
+            }
+            XCTAssertTrue(message.contains("No speech"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ClipPipelineEngine.clipsPlanURL(in: dir).path),
+                       "No plan (and so no approved clip / XML / render) may exist for silence")
+    }
+
+    func testVideoOnlyInputAsksForTranscriptWithoutStartingATranscriber() async throws {
+        let root = try QAAuditFixtures.makeTempDir("video-only")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let episode = root.appendingPathComponent("b-roll.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: episode, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 60)
+
+        let runtime = QAFakeRuntime()
+        runtime.overrides[.hyperframes] = ResolvedRuntimeTool(toolID: .hyperframes, path: "/fake/hyperframes", source: .settingsOverride, isAvailable: true)
+        runtime.overrides[.whisper] = ResolvedRuntimeTool(toolID: .whisper, path: "/fake/whisper-cli", source: .settingsOverride, isAvailable: true)
+        let executor = QARecordingExecutor { _, _ in RuntimeProbeOutput(exitCode: 0, stdout: "") }
+        let engine = CatchEditEngine(runtime: runtime, executor: executor)
+        let (state, _) = try engine.initEditProject(takeURL: episode)
+        let dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+        let callsBefore = executor.calls.count
+
+        XCTAssertThrowsError(try engine.transcribeTake(projectDir: dir, engine: "auto")) { error in
+            guard case CatchEditError.noAudioTrack(let message) = error else {
+                return XCTFail("Expected noAudioTrack, got \(error)")
+            }
+            XCTAssertTrue(message.contains("no audio track"))
+            XCTAssertTrue(message.contains("Attach a transcript"))
+            XCTAssertFalse(message.contains("whisper-cli"), "must not blame the toolchain")
+        }
+        let transcriberCalls = executor.calls.dropFirst(callsBefore).filter { $0.executable.hasPrefix("/fake/") }
+        XCTAssertTrue(transcriberCalls.isEmpty, "no transcriber may be started for video-only input")
+
+        // Attaching an SRT still enables scoring input.
+        let srt = root.appendingPathComponent("b-roll.srt")
+        try "1\n00:00:00,000 --> 00:00:01,500\nHello from the attached transcript\n".write(to: srt, atomically: true, encoding: .utf8)
+        let attached = try engine.transcribeTake(projectDir: dir, engine: "auto", externalTranscriptPath: srt.path)
+        XCTAssertFalse(attached.transcript.words.isEmpty)
+    }
+
+    func testScoringImportedEpisodeReferencesOriginalWithoutDuplicatingIt() async throws {
+        let root = try QAAuditFixtures.makeTempDir("no-duplicate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let episode = root.appendingPathComponent("Episode 7.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: episode, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 90)
+        let hashBefore = try QAAuditFixtures.sha256(episode)
+        let mtimeBefore = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: episode.path)[.modificationDate] as? Date)
+
+        let engine = CatchEditEngine()
+        let (state, _) = try engine.initEditProject(takeURL: episode)
+        let dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+        let words = makeSyntheticTranscriptWords(segments: [(start: 0.1, text: "A short scored line for the clip", wordDur: 0.3)])
+        try QAAuditFixtures.writeTranscript(words: words, source: episode, projectDir: dir)
+        _ = try engine.transcribeTake(projectDir: dir) // regenerates composition like the scoring path
+        let pipeline = ClipPipelineEngine(editEngine: engine)
+        try pipeline.saveClipPlan(EpisodeClipPlan(
+            episodePath: episode.path,
+            sourceFPS: state.fps,
+            clips: [ClipCandidate(id: "clip-01", title: "T", hookText: "H", rawStart: 0.1, rawEnd: 2.0, snappedStart: 0.1, snappedEnd: 2.0, score: 70)]
+        ), in: dir)
+        let xml = root.appendingPathComponent("out.xml")
+        try pipeline.exportTimelineXML(projectDir: dir, destination: xml)
+
+        // No second regular file holding the source bytes anywhere in the sidecar.
+        let sourceInode = try XCTUnwrap(QAAuditFixtures.inode(episode))
+        let enumerator = try XCTUnwrap(FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey]))
+        for case let url as URL in enumerator {
+            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) == (try? FileManager.default.attributesOfItem(atPath: episode.path)[.size] as? Int),
+                  QAAuditFixtures.inode(url) != sourceInode else { continue }
+            XCTAssertNotEqual(try QAAuditFixtures.sha256(url), hashBefore, "Duplicate of the source found at \(url.path)")
+        }
+        let xmlText = try String(contentsOf: xml, encoding: .utf8)
+        XCTAssertTrue(xmlText.contains("Episode%207.mp4"), "XML must reference the original in place")
+        XCTAssertEqual(try QAAuditFixtures.sha256(episode), hashBefore)
+        let mtimeAfter = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: episode.path)[.modificationDate] as? Date)
+        XCTAssertEqual(mtimeAfter, mtimeBefore)
+    }
+
+    @MainActor
+    func testOutSeamAtEndOfSourceResetsBothPlayControlsAndReplays() async throws {
+        let root = try QAAuditFixtures.makeTempDir("out-seam")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let episode = root.appendingPathComponent("short.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: episode, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 75)
+        let duration = AVURLAsset(url: episode).duration.seconds
+
+        let clip = ClipCandidate(id: "clip-01", title: "End", hookText: "H", rawStart: 0.2, rawEnd: duration, snappedStart: 0.2, snappedEnd: duration, score: 60)
+        // The stop point can never be past the playable end.
+        let range = PodcastClipsSheetModel.boundaryAuditionRange(for: clip, checkOutBoundary: true, playableDuration: duration)
+        XCTAssertLessThanOrEqual(range.end, duration)
+        XCTAssertLessThan(range.start, range.end)
+
+        let model = PodcastClipsSheetModel(primaryVideoURL: episode, editEngine: CatchEditEngine())
+        model.plan = EpisodeClipPlan(episodePath: episode.path, clips: [clip])
+        for _ in 0..<100 where model.auditionPlayer.currentItem?.status != .readyToPlay {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        model.playBoundarySeam(for: clip, checkOutBoundary: true)
+        XCTAssertTrue(model.isAuditionPlaying)
+        for _ in 0..<250 where model.isAuditionPlaying {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(model.isAuditionPlaying, "Both Clip Audition and candidate controls must return to Play at EOF")
+
+        // The next click replays the clip from its start instead of sticking at EOF.
+        model.toggleAuditionPlayPause()
+        XCTAssertTrue(model.isAuditionPlaying)
+        XCTAssertEqual(model.auditionPlayhead, clip.snappedStart, accuracy: 0.05)
+        model.auditionPlayer.pause()
+    }
+}

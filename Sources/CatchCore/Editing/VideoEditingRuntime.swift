@@ -404,19 +404,93 @@ public struct SystemRuntimeCommandProber: RuntimeCommandProber {
             return nil
         }
 
+        // Drain both pipes concurrently from launch: a child that fills a 64 KiB pipe buffer
+        // would otherwise block forever and be reported as a timeout.
+        let stdoutReader = PipeDrain(handle: stdoutPipe.fileHandleForReading, limit: Self.retainedOutputLimit)
+        let stderrReader = PipeDrain(handle: stderrPipe.fileHandleForReading, limit: Self.retainedOutputLimit)
+        stdoutReader.start()
+        stderrReader.start()
+
         if done.wait(timeout: .now() + timeoutSeconds) == .timedOut {
             process.terminate()
-            _ = done.wait(timeout: .now() + 1.0)
+            if done.wait(timeout: .now() + 2.0) == .timedOut {
+                kill(process.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 2.0)
+            }
+            // Join the readers so no thread outlives the reaped child.
+            _ = stdoutReader.join(timeout: 2.0)
+            _ = stderrReader.join(timeout: 2.0)
             return nil
         }
 
-        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        let outData = stdoutReader.join(timeout: 5.0)
+        let errData = stderrReader.join(timeout: 5.0)
         return RuntimeProbeOutput(
             exitCode: process.terminationStatus,
             stdout: String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines),
             stderr: String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         )
+    }
+
+    /// Diagnostics retained per stream. Head and tail are kept so end-of-run markers survive.
+    static let retainedOutputLimit = 8 * 1024 * 1024
+}
+
+/// Reads a pipe to EOF on a background thread, retaining at most `limit` bytes
+/// (the first half and the most recent half) so verbose tools can't exhaust memory.
+final class PipeDrain: @unchecked Sendable {
+    private let handle: FileHandle
+    private let limit: Int
+    private let finished = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var head = Data()
+    private var tail = Data()
+    private var droppedBytes = 0
+
+    init(handle: FileHandle, limit: Int) {
+        self.handle = handle
+        self.limit = max(1024, limit)
+    }
+
+    func start() {
+        let thread = Thread { [self] in
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                append(chunk)
+            }
+            finished.signal()
+        }
+        thread.stackSize = 256 * 1024
+        thread.start()
+    }
+
+    private func append(_ chunk: Data) {
+        lock.lock(); defer { lock.unlock() }
+        let half = limit / 2
+        if head.count < half {
+            let take = min(half - head.count, chunk.count)
+            head.append(chunk.prefix(take))
+            if take == chunk.count { return }
+            tail.append(chunk.dropFirst(take))
+        } else {
+            tail.append(chunk)
+        }
+        if tail.count > half {
+            let excess = tail.count - half
+            droppedBytes += excess
+            tail = Data(tail.suffix(half))
+        }
+    }
+
+    /// Waits for EOF (up to `timeout`) and returns the retained bytes.
+    func join(timeout: TimeInterval) -> Data {
+        _ = finished.wait(timeout: .now() + timeout)
+        lock.lock(); defer { lock.unlock() }
+        if droppedBytes > 0 {
+            return head + Data("\n…[\(droppedBytes) bytes of output omitted]…\n".utf8) + tail
+        }
+        return head + tail
     }
 }
 

@@ -599,3 +599,161 @@ final class ProjectMemoryBriefXMLTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: xmlBundlePath))
     }
 }
+
+// MARK: - QA Audit 2026-12-11 Regressions (P1-1 frame rate, P2-1 stream declarations)
+
+extension ProjectMemoryBriefXMLTests {
+    private func xmlDocument(_ url: URL) throws -> XMLDocument {
+        try XMLDocument(contentsOf: url, options: [])
+    }
+
+    private func rates(_ doc: XMLDocument, xpath: String) throws -> [(timebase: Int, ntsc: String)] {
+        try doc.nodes(forXPath: xpath).compactMap { node in
+            guard let el = node as? XMLElement,
+                  let tb = el.elements(forName: "timebase").first?.stringValue.flatMap({ Int($0) }),
+                  let ntsc = el.elements(forName: "ntsc").first?.stringValue else { return nil }
+            return (tb, ntsc)
+        }
+    }
+
+    private func approvedPlan(episode: URL, fps: Double, start: Double, end: Double) -> EpisodeClipPlan {
+        EpisodeClipPlan(
+            episodePath: episode.path,
+            sourceFPS: fps,
+            clips: [ClipCandidate(id: "clip-01", title: "Late Hook", hookText: "Hook", rawStart: start, rawEnd: end, snappedStart: start, snappedEnd: end, score: 80)]
+        )
+    }
+
+    private func assertLinksResolve(_ doc: XMLDocument, file: StaticString = #filePath, line: UInt = #line) throws {
+        let ids = Set(try doc.nodes(forXPath: "//clipitem/@id").compactMap(\.stringValue))
+        let refs = try doc.nodes(forXPath: "//link/linkclipref").compactMap(\.stringValue)
+        for ref in refs {
+            XCTAssertTrue(ids.contains(ref), "Unresolvable link \(ref)", file: file, line: line)
+        }
+    }
+
+    func testNTSCSourceRateFlowsFromImportThroughScoringEntryPointToXMEMLAndCSV() async throws {
+        let cases: [(num: Int32, den: Int32, timebase: Int)] = [(30000, 1001, 30), (24000, 1001, 24), (60000, 1001, 60)]
+        for c in cases {
+            let root = try QAAuditFixtures.makeTempDir("ntsc-\(c.timebase)")
+            defer { try? FileManager.default.removeItem(at: root) }
+            let episode = root.appendingPathComponent("Episode \(c.timebase)p.mp4")
+            try await QAAuditFixtures.writeVideoOnlyMP4(
+                to: episode,
+                frameDuration: CMTime(value: CMTimeValue(c.den), timescale: c.num),
+                frameCount: 90
+            )
+            let exact = Double(c.num) / Double(c.den)
+
+            // Scoring entry point (Podcast Clips "Save & Score") initialises with no fps argument.
+            let engine = CatchEditEngine()
+            let (fresh, created) = try engine.initEditProject(takeURL: episode)
+            XCTAssertTrue(created)
+            XCTAssertEqual(fresh.fps, exact, accuracy: 1e-6, "fresh project must use the true source rate")
+            XCTAssertEqual(fresh.fpsSource, "source")
+            let projectDir = URL(fileURLWithPath: fresh.projectDir, isDirectory: true)
+
+            // Simulate a project created by the old defaulting code, plus a plan scored from it.
+            var legacy = fresh
+            legacy.fps = Double(c.timebase)
+            legacy.fpsSource = nil
+            try engine.saveState(legacy, in: projectDir)
+            let pipeline = ClipPipelineEngine(editEngine: engine)
+            try pipeline.saveClipPlan(approvedPlan(episode: episode, fps: Double(c.timebase), start: 1.25, end: 2.5), in: projectDir)
+
+            let (repaired, reCreated) = try engine.initEditProject(takeURL: episode)
+            XCTAssertFalse(reCreated)
+            XCTAssertEqual(repaired.fps, exact, accuracy: 1e-6, "defaulted rate must be repaired from source metadata")
+            let edl = try engine.loadOrCreateEDL(state: repaired, in: projectDir)
+            XCTAssertEqual(edl.fps, exact, accuracy: 1e-6)
+
+            let xmlURL = root.appendingPathComponent("selects.xml")
+            try pipeline.exportTimelineXML(projectDir: projectDir, destination: xmlURL, layout: .both)
+            let doc = try xmlDocument(xmlURL)
+
+            let fileRates = try rates(doc, xpath: "//file[pathurl]/rate")
+            let seqRates = try rates(doc, xpath: "//sequence/rate")
+            let clipRates = try rates(doc, xpath: "//clipitem/rate")
+            XCTAssertEqual(fileRates.count, 1)
+            XCTAssertGreaterThanOrEqual(seqRates.count, 2)
+            for r in fileRates + seqRates + clipRates {
+                XCTAssertEqual(r.timebase, c.timebase)
+                XCTAssertEqual(r.ntsc, "TRUE", "\(c.num)/\(c.den) must export as NTSC everywhere")
+            }
+
+            // The plan (which drives the Premiere CSV/MD timecodes) now shares the same basis.
+            let plan = try pipeline.loadClipPlan(in: projectDir)
+            XCTAssertEqual(plan.sourceFPS, exact, accuracy: 1e-6)
+            let tb = XMEMLTimebase(fps: plan.sourceFPS)
+            let firstIn = try XCTUnwrap(doc.nodes(forXPath: "(//clipitem/in)[1]").first?.stringValue.flatMap { Int($0) })
+            XCTAssertEqual(firstIn, tb.frames(for: 1.25))
+            // A marker one hour in agrees with the CSV basis (NTSC drift is ~0.1% per hour).
+            XCTAssertEqual(tb.frames(for: 3600), Int(floor(3600 * exact + 0.5)))
+            XCTAssertNotEqual(tb.frames(for: 3600), c.timebase * 3600)
+        }
+    }
+
+    func testExplicitFrameRateOverrideIsNeverRetimedFromSource() async throws {
+        let root = try QAAuditFixtures.makeTempDir("fps-override")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let episode = root.appendingPathComponent("override.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: episode, frameDuration: CMTime(value: 1001, timescale: 30000), frameCount: 30)
+        let engine = CatchEditEngine()
+        let (state, _) = try engine.initEditProject(takeURL: episode, fps: 25)
+        XCTAssertEqual(state.fps, 25)
+        XCTAssertEqual(state.fpsSource, "override")
+        let again = try engine.repairSourceFrameRateIfNeeded(projectDir: URL(fileURLWithPath: state.projectDir))
+        XCTAssertEqual(again.fps, 25)
+    }
+
+    func testEngineXMLExportDeclaresOnlyProbedStreams() async throws {
+        let root = try QAAuditFixtures.makeTempDir("xml-streams")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = CatchEditEngine()
+        let pipeline = ClipPipelineEngine(editEngine: engine)
+
+        func export(_ take: URL, mic: URL? = nil) throws -> XMLDocument {
+            let (state, _) = try engine.initEditProject(takeURL: take)
+            let dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+            if let mic {
+                var s = state
+                s.streams.mic = mic.path
+                try engine.saveState(s, in: dir)
+            }
+            try pipeline.saveClipPlan(approvedPlan(episode: take, fps: state.fps, start: 0.2, end: 0.9), in: dir)
+            let out = root.appendingPathComponent("\(take.deletingPathExtension().lastPathComponent).xml")
+            try pipeline.exportTimelineXML(projectDir: dir, destination: out, layout: .stringOut)
+            return try xmlDocument(out)
+        }
+
+        // 1. Video-only footage: one picture track, zero audio tracks.
+        let videoOnly = root.appendingPathComponent("video-only.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: videoOnly, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 30)
+        let v = try export(videoOnly)
+        XCTAssertEqual(try v.nodes(forXPath: "//sequence/media/video/track").count, 1)
+        XCTAssertEqual(try v.nodes(forXPath: "//sequence/media/audio/track").count, 0)
+        XCTAssertEqual(try v.nodes(forXPath: "//file[pathurl]/media/audio").count, 0)
+        try assertLinksResolve(v)
+
+        // 2. Mono audio-only episode: no picture track, exactly one audio track.
+        let audioOnly = root.appendingPathComponent("audio-only.wav")
+        try QAAuditFixtures.writeSilentMonoWAV(to: audioOnly, seconds: 1.5)
+        let a = try export(audioOnly)
+        XCTAssertEqual(try a.nodes(forXPath: "//sequence/media/video/track").count, 0)
+        XCTAssertEqual(try a.nodes(forXPath: "//sequence/media/audio/track").count, 1)
+        XCTAssertEqual(try a.nodes(forXPath: "//file[pathurl]/media/video").count, 0)
+        XCTAssertEqual(try a.nodes(forXPath: "//file[pathurl]/media/audio/channelcount").first?.stringValue, "1")
+        try assertLinksResolve(a)
+
+        // 3. Picture with a separate mono mic: picture from the MP4, one audio track from the WAV.
+        let picture = root.appendingPathComponent("picture.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: picture, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 30)
+        let mic = root.appendingPathComponent("picture-mic.wav")
+        try QAAuditFixtures.writeSilentMonoWAV(to: mic, seconds: 1.5)
+        let pm = try export(picture, mic: mic)
+        XCTAssertEqual(try pm.nodes(forXPath: "//sequence/media/video/track").count, 1)
+        XCTAssertEqual(try pm.nodes(forXPath: "//sequence/media/audio/track").count, 1)
+        XCTAssertEqual(try pm.nodes(forXPath: "//file[pathurl]").count, 2)
+        try assertLinksResolve(pm)
+    }
+}

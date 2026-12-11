@@ -101,7 +101,8 @@ final class VideoStudioUXv2Tests: XCTestCase {
                 customInstructions: "Tighten opener and punch in on hook.",
                 openRevisionNotes: [sampleNote],
                 isRevisionRound: true,
-                revisionFrameGrabPaths: [sampleNote.id: "/tmp/grab-f216.png"]
+                revisionFrameGrabPaths: [sampleNote.id: "/tmp/grab-f216.png"],
+                pythonExecutablePath: "/opt/homebrew/bin/python3"
             ))
 
             XCTAssertTrue(prompt.contains("Stage 6 Revision Round"))
@@ -639,5 +640,37 @@ final class VideoStudioUXv2Tests: XCTestCase {
             XCTFail("Expected cancelled job state, got \(controller.jobState)")
         }
         XCTAssertEqual(try TakeMediaStamp.from(url: takeURL, requireMP4: true), rawStampBefore)
+    }
+}
+
+// MARK: - QA Audit 2026-12-11 Regression (P2-8 configured Python runtime)
+
+extension VideoStudioUXv2Tests {
+    func testExternalAgentPromptUsesConfiguredPythonAndRoundTripsQuotedPaths() throws {
+        let python = "/opt/My Tools/py \"3.12\"/bin/python3"
+        let script = "/opt/Catch Scripts/it's \"quoted\"/catch-studio-mcp.py"
+        let prompt = SkillLaneCatalog.buildStructuredPrompt(context: SkillEditPromptContext(
+            lane: SkillLaneCatalog.lane(for: .podcastHookSplitter),
+            takeURL: URL(fileURLWithPath: "/tmp/demo-take.mp4"),
+            projectDir: URL(fileURLWithPath: "/tmp/demo-take.catch-edit"),
+            mcpScriptPath: script,
+            pythonExecutablePath: python
+        ))
+        XCTAssertFalse(prompt.contains("/opt/homebrew/bin/python3"))
+        let jsonBlock = try XCTUnwrap(prompt.components(separatedBy: "```json\n").dropFirst().first?.components(separatedBy: "\n```").first)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonBlock.utf8)) as? [String: Any])
+        let server = try XCTUnwrap((parsed["mcpServers"] as? [String: Any])?["catch-studio"] as? [String: Any])
+        XCTAssertEqual(server["command"] as? String, python)
+        XCTAssertEqual(server["args"] as? [String], [script])
+
+        // No validated runtime: the prompt surfaces that instead of handing off a broken config.
+        let unavailable = SkillLaneCatalog.buildStructuredPrompt(context: SkillEditPromptContext(
+            lane: SkillLaneCatalog.lane(for: .podcastHookSplitter),
+            takeURL: URL(fileURLWithPath: "/tmp/demo-take.mp4"),
+            projectDir: URL(fileURLWithPath: "/tmp/demo-take.catch-edit"),
+            mcpScriptPath: script
+        ))
+        XCTAssertFalse(unavailable.contains("\"mcpServers\""))
+        XCTAssertTrue(unavailable.contains("no validated Python 3 runtime"))
     }
 }

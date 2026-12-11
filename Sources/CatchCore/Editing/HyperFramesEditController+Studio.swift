@@ -171,7 +171,11 @@ public extension HyperFramesEditController {
             openRevisionNotes: openRevisionNotes,
             isRevisionRound: isRevisionRound,
             revisionFrameGrabPaths: revisionFrameGrabPaths,
-            projectMemory: projectMemory
+            projectMemory: projectMemory,
+            pythonExecutablePath: {
+                let python = runtime.resolve(.python3)
+                return python.isAvailable ? python.path : nil
+            }()
         )
         return SkillLaneCatalog.buildStructuredPrompt(context: ctx)
     }

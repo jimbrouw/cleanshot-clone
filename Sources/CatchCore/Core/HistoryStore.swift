@@ -143,6 +143,12 @@ public final class HistoryStore: ObservableObject {
     private let dbURL: URL
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "com.catchapp.historystore")
+    /// Snapshot generation, incremented on `queue` each time the database is read for a reload.
+    private var snapshotGeneration: UInt64 = 0
+    /// Newest generation published to `items` / `deletedItems` (main thread only).
+    private var publishedGeneration: UInt64 = 0
+    /// Test hook: lets a test hold a background reload's main-queue publication.
+    var backgroundPublishInterceptor: ((@escaping () -> Void) -> Void)?
 
     public init(rootDirectory: URL? = nil) {
         let defaultRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -690,21 +696,51 @@ public final class HistoryStore: ObservableObject {
         reload()
     }
 
-    public func restoreFromRecentlyDeleted(ids: [UUID]) {
-        guard !ids.isEmpty else { return }
+    /// Restores soft-deleted rows and returns the IDs that were actually restored
+    /// (rows that were purged or pruned in the meantime are skipped).
+    @discardableResult
+    public func restoreFromRecentlyDeleted(ids: [UUID]) -> [UUID] {
+        guard !ids.isEmpty else { return [] }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var restored: [UUID] = []
         queue.sync {
-            let sql = "UPDATE history_items SET deleted_at = NULL WHERE id = ?;"
+            let sql = "UPDATE history_items SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL;"
             for id in ids {
                 var stmt: OpaquePointer?
                 if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
                     sqlite3_bind_text(stmt, 1, id.uuidString, -1, transient)
-                    sqlite3_step(stmt)
+                    if sqlite3_step(stmt) == SQLITE_DONE, sqlite3_changes(db) > 0 {
+                        restored.append(id)
+                    }
                 }
                 sqlite3_finalize(stmt)
             }
         }
         reload()
+        return restored
+    }
+
+    /// A cheap fingerprint of every file `transcriptText(for:)` may read, so caches can tell when a
+    /// transcript was attached, replaced or removed even though the raw media never changes.
+    public static func transcriptSourceSignature(for item: CaptureHistoryItem) -> String {
+        let fileURL = URL(fileURLWithPath: item.filePath)
+        let projectDir: URL = {
+            if let projectPath = item.projectPath, !projectPath.isEmpty {
+                return URL(fileURLWithPath: projectPath, isDirectory: true)
+            }
+            return CatchEditEngine.defaultProjectDirectory(for: fileURL)
+        }()
+        let candidates = [
+            CatchEditEngine.outputTranscriptURL(in: projectDir),
+            CatchEditEngine.sourceTranscriptURL(in: projectDir),
+            TakeCaptions.sidecar(for: fileURL)
+        ]
+        let parts = candidates.map { url -> String in
+            var st = stat()
+            guard stat(url.path, &st) == 0 else { return "-" }
+            return "\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_ino)"
+        }
+        return projectDir.path + "|" + parts.joined(separator: "|")
     }
 
     public func emptyRecentlyDeleted() {
@@ -917,7 +953,10 @@ public final class HistoryStore: ObservableObject {
     public func reload() {
         var loadedActive: [CaptureHistoryItem] = []
         var loadedDeleted: [CaptureHistoryItem] = []
+        var generation: UInt64 = 0
         queue.sync {
+            snapshotGeneration &+= 1
+            generation = snapshotGeneration
             let sql = """
             SELECT \(Self.selectHistoryColumns)
             FROM history_items
@@ -937,15 +976,32 @@ public final class HistoryStore: ObservableObject {
             }
         }
         loadedDeleted.sort { ($0.deletedAt ?? $0.createdAt) > ($1.deletedAt ?? $1.createdAt) }
+        let active = loadedActive
+        let deleted = loadedDeleted
         if Thread.isMainThread {
-            self.items = loadedActive
-            self.deletedItems = loadedDeleted
+            publishSnapshot(generation: generation, active: active, deleted: deleted)
         } else {
-            DispatchQueue.main.async {
-                self.items = loadedActive
-                self.deletedItems = loadedDeleted
+            let publish: () -> Void = { [weak self] in
+                _ = self?.publishSnapshot(generation: generation, active: active, deleted: deleted)
+            }
+            if let interceptor = backgroundPublishInterceptor {
+                interceptor { DispatchQueue.main.async(execute: publish) }
+            } else {
+                DispatchQueue.main.async(execute: publish)
             }
         }
+    }
+
+    /// Publishes a snapshot only if it is newer than the last one published, so a background
+    /// reload that reaches the main queue late can never overwrite a newer committed state.
+    @discardableResult
+    func publishSnapshot(generation: UInt64, active: [CaptureHistoryItem], deleted: [CaptureHistoryItem]) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard generation > publishedGeneration else { return false }
+        publishedGeneration = generation
+        items = active
+        deletedItems = deleted
+        return true
     }
 
     private func readRow(_ stmt: OpaquePointer?) -> CaptureHistoryItem? {

@@ -401,7 +401,7 @@ extension LocalStudioBridge {
     private func handleInitEditProject(_ request: [String: Any]) throws -> [String: Any] {
         let takeURL = try resolveTakeURL(from: request)
         let lane = (request["lane"] as? String) ?? "hyperframes"
-        let fps = numericDouble(request["fps"]) ?? 30.0
+        let fps = numericDouble(request["fps"])
         let width = request["width"] as? Int
         let height = request["height"] as? Int
         let name = request["name"] as? String
