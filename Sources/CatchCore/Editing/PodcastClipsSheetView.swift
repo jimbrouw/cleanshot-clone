@@ -982,10 +982,11 @@ public struct PodcastClipsSheetView: View {
             Text("Window: \(Int(model.minDurationSeconds))–\(Int(model.maxDurationSeconds))s")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            Button("Attach Transcript (.srt/.vtt/.txt/.json)…") {
+            Button("Attach Transcript (Optional)…") {
                 model.attachExternalTranscriptFromPanel()
             }
             .controlSize(.small)
+            .help("Optional: attach an existing .srt, .vtt, .txt, or Whisper .json transcript. Otherwise Save & Score auto-transcribes from the video's audio.")
             .disabled(model.isBusy)
 
             Spacer()

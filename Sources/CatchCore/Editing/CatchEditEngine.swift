@@ -2316,22 +2316,48 @@ public final class CatchEditEngine: @unchecked Sendable {
             }
         }
 
-        // 3. Try local `whisper-cli` when requested or in auto mode (if WHISPER_MODEL is configured)
+        // 3. Try local `whisper-cli` when requested or in auto mode (auto-discovering local ggml models if WHISPER_MODEL is unset)
         if requestedEngine == "whisper" || requestedEngine == "auto" {
             let whisper = runtime.resolve(.whisper)
             let env = runtime.subprocessEnvironment()
-            let modelPath = env["WHISPER_MODEL"]
+            let modelPath = Self.resolveWhisperModelPath(environment: env)
             if whisper.isAvailable, whisper.source != .npxFallback, let whisperPath = whisper.path, let modelPath, FileManager.default.fileExists(atPath: modelPath) {
+                let wavTemp = projectDir.appendingPathComponent(".whisper-input-16k.wav")
                 let prefix = projectDir.appendingPathComponent(".whisper-out.tmp")
                 let jsonOut = URL(fileURLWithPath: prefix.path + ".json")
-                defer { try? FileManager.default.removeItem(at: jsonOut) }
-                let args = ["-m", modelPath, "-f", audioSourcePath, "-l", language, "-ojf", "-of", prefix.path]
+                defer {
+                    try? FileManager.default.removeItem(at: wavTemp)
+                    try? FileManager.default.removeItem(at: jsonOut)
+                }
+
+                // whisper-cli requires 16kHz mono PCM WAV; extract non-destructively via ffmpeg when input isn't already WAV
+                var whisperInputPath = audioSourcePath
+                let inputExt = URL(fileURLWithPath: audioSourcePath).pathExtension.lowercased()
+                if inputExt != "wav", let ffmpegPath = runtime.resolve(.ffmpeg).path {
+                    let extractProc = executor.execute(
+                        executable: ffmpegPath,
+                        arguments: [
+                            "-hide_banner", "-loglevel", "error", "-y",
+                            "-i", audioSourcePath,
+                            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                            wavTemp.path
+                        ],
+                        workingDirectory: projectDir,
+                        environment: env,
+                        timeoutSeconds: 180
+                    )
+                    if extractProc?.exitCode == 0 && FileManager.default.fileExists(atPath: wavTemp.path) {
+                        whisperInputPath = wavTemp.path
+                    }
+                }
+
+                let args = ["-m", modelPath, "-f", whisperInputPath, "-l", language, "-ojf", "-of", prefix.path]
                 if let proc = executor.execute(
                     executable: whisperPath,
                     arguments: args,
                     workingDirectory: projectDir,
                     environment: env,
-                    timeoutSeconds: 180
+                    timeoutSeconds: 300
                 ), proc.exitCode == 0, let data = try? Data(contentsOf: jsonOut),
                    let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
                     return CatchTranscriptDocument(
@@ -2380,43 +2406,141 @@ public final class CatchEditEngine: @unchecked Sendable {
         return words
     }
 
+    public static func resolveWhisperModelPath(environment: [String: String]) -> String? {
+        let fm = FileManager.default
+        if let explicit = environment["WHISPER_MODEL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty,
+           fm.fileExists(atPath: explicit) {
+            return explicit
+        }
+        let home = NSHomeDirectory()
+        let searchDirs = [
+            "\(home)/.cache/hyperframes/whisper/models",
+            "\(home)/.cache/whisper",
+            "\(home)/Library/Application Support/Catch/WhisperModels",
+            "/opt/homebrew/share/whisper-cpp/models",
+            "/usr/local/share/whisper-cpp/models"
+        ]
+        let preferredNames = [
+            "ggml-small.en.bin",
+            "ggml-small.bin",
+            "ggml-base.en.bin",
+            "ggml-base.bin",
+            "ggml-medium.en.bin",
+            "ggml-medium.bin",
+            "ggml-tiny.en.bin",
+            "ggml-tiny.bin"
+        ]
+        for dir in searchDirs {
+            for name in preferredNames {
+                let candidate = (dir as NSString).appendingPathComponent(name)
+                if fm.fileExists(atPath: candidate) {
+                    return candidate
+                }
+            }
+            if let entries = try? fm.contentsOfDirectory(atPath: dir),
+               let anyModel = entries.sorted().first(where: { $0.hasPrefix("ggml-") && $0.hasSuffix(".bin") }) {
+                return (dir as NSString).appendingPathComponent(anyModel)
+            }
+        }
+        return nil
+    }
+
     public static func parseWhisperWords(from data: Data) -> [TranscriptWord]? {
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
         if let arr = json as? [[String: Any]] {
-            return arr.compactMap { item in
+            // Supports both word-level arrays and Catch `.catch-captions.json` cue arrays
+            var words: [TranscriptWord] = []
+            for item in arr {
                 guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty,
-                      let start = item["start"] as? Double,
-                      let end = item["end"] as? Double else { return nil }
-                return TranscriptWord(text: text, start: start, end: end)
+                      let start = numericDouble(item["start"]),
+                      let end = numericDouble(item["end"]) else { continue }
+                if text.contains(" ") {
+                    words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
+                } else {
+                    words.append(TranscriptWord(text: text, start: start, end: max(start + 0.01, end)))
+                }
             }
+            return words.isEmpty ? nil : words
         }
         if let obj = json as? [String: Any] {
             if let wordsArr = obj["words"] as? [[String: Any]] {
-                return wordsArr.compactMap { item in
+                let parsed = wordsArr.compactMap { item -> TranscriptWord? in
                     guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty,
-                          let start = item["start"] as? Double,
-                          let end = item["end"] as? Double else { return nil }
-                    return TranscriptWord(text: text, start: start, end: end)
+                          let start = numericDouble(item["start"]),
+                          let end = numericDouble(item["end"]) else { return nil }
+                    return TranscriptWord(text: text, start: start, end: max(start + 0.01, end))
                 }
+                if !parsed.isEmpty { return parsed }
             }
+            // OpenAI Whisper / WhisperX / Descript / Premiere `segments` array
+            if let segments = obj["segments"] as? [[String: Any]] {
+                var words: [TranscriptWord] = []
+                for seg in segments {
+                    if let segWords = seg["words"] as? [[String: Any]], !segWords.isEmpty {
+                        for item in segWords {
+                            guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !text.isEmpty,
+                                  let start = numericDouble(item["start"]),
+                                  let end = numericDouble(item["end"]) else { continue }
+                            words.append(TranscriptWord(text: text, start: start, end: max(start + 0.01, end)))
+                        }
+                    } else if let text = (seg["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !text.isEmpty,
+                              let start = numericDouble(seg["start"]),
+                              let end = numericDouble(seg["end"]) {
+                        words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
+                    }
+                }
+                if !words.isEmpty { return words }
+            }
+            // whisper.cpp `-ojf` `transcription` array
             if let segments = obj["transcription"] as? [[String: Any]] {
                 var words: [TranscriptWord] = []
                 for seg in segments {
-                    for tok in (seg["tokens"] as? [[String: Any]] ?? []) {
-                        guard let raw = tok["text"] as? String else { continue }
-                        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !t.isEmpty, !t.hasPrefix("[_"),
-                              let off = tok["offsets"] as? [String: Any],
-                              let from = off["from"] as? Double,
-                              let to = off["to"] as? Double else { continue }
-                        words.append(TranscriptWord(text: t, start: from / 1000.0, end: to / 1000.0))
+                    if let tokens = seg["tokens"] as? [[String: Any]], !tokens.isEmpty {
+                        for tok in tokens {
+                            guard let raw = tok["text"] as? String else { continue }
+                            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !t.isEmpty, !t.hasPrefix("[_"),
+                                  let off = tok["offsets"] as? [String: Any],
+                                  let from = numericDouble(off["from"]),
+                                  let to = numericDouble(off["to"]) else { continue }
+                            words.append(TranscriptWord(text: t, start: from / 1000.0, end: max((from / 1000.0) + 0.01, to / 1000.0)))
+                        }
+                    } else if let text = (seg["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !text.isEmpty,
+                              let off = seg["offsets"] as? [String: Any],
+                              let from = numericDouble(off["from"]),
+                              let to = numericDouble(off["to"]) {
+                        words.append(contentsOf: expandCuesToWords([CaptionCue(start: from / 1000.0, end: max((from / 1000.0) + 0.05, to / 1000.0), text: text)]))
                     }
                 }
-                return words
+                if !words.isEmpty { return words }
+            }
+            // Generic `cues` array
+            if let cuesArr = obj["cues"] as? [[String: Any]] {
+                var words: [TranscriptWord] = []
+                for cue in cuesArr {
+                    guard let text = (cue["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !text.isEmpty,
+                          let start = numericDouble(cue["start"]),
+                          let end = numericDouble(cue["end"]) else { continue }
+                    words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
+                }
+                if !words.isEmpty { return words }
             }
         }
+        return nil
+    }
+
+    private static func numericDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let i = value as? Int { return Double(i) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String { return Double(s) }
         return nil
     }
 

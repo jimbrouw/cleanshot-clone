@@ -455,6 +455,33 @@ public enum ExternalMediaImporter {
                     words: words
                 )
             }
+            // Detect Catch's own `.handoff.json` metadata sidecar and either follow any linked transcript or explain clearly
+            if url.lastPathComponent.lowercased().hasSuffix(".handoff.json") ||
+                ((try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["schema"] as? String)?.hasPrefix("catch.take.handoff") == true {
+                if let handoff = try? JSONDecoder().decode(TakeHandoff.self, from: data) {
+                    let folder = url.deletingLastPathComponent()
+                    let linkedCandidates = [
+                        handoff.captions?.word_transcript_json,
+                        handoff.captions?.srt,
+                        handoff.captions?.catch_captions_json
+                    ].compactMap { $0 }
+                    for rel in linkedCandidates {
+                        let linkedURL = folder.appendingPathComponent(rel)
+                        if FileManager.default.fileExists(atPath: linkedURL.path),
+                           let parsed = try? parseTranscriptFile(
+                            at: linkedURL,
+                            durationSeconds: durationSeconds,
+                            sourceAudioPath: sourceAudioPath,
+                            language: language
+                           ) {
+                            return parsed
+                        }
+                    }
+                }
+                throw ExternalMediaImportError.invalidTranscript(
+                    "\(url.lastPathComponent) is Catch's take metadata file, not a transcript. Pick an .srt, .vtt, .txt, or Whisper .json transcript — or click Save & Score to auto-transcribe directly from the video's audio."
+                )
+            }
             throw ExternalMediaImportError.invalidTranscript("Could not parse word timestamps from JSON transcript: \(url.lastPathComponent)")
 
         case "srt":
