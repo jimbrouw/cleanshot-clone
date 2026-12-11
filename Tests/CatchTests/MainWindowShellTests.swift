@@ -568,3 +568,120 @@ final class MainWindowShellTests: XCTestCase {
         win.orderOut(nil)
     }
 }
+
+// MARK: - QA Audit 2026-12-11 Regressions (P2-2 transcript cache, P2-3 undo, P2-6 snapshot ordering)
+
+extension MainWindowShellTests {
+    @MainActor
+    private func makeShellState(_ prefix: String) -> (state: CatchMainWindowState, history: HistoryStore, dir: URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        let history = HistoryStore(rootDirectory: dir.appendingPathComponent("History", isDirectory: true))
+        let defaults = UserDefaults(suiteName: "\(prefix)-\(UUID().uuidString)")!
+        let state = CatchMainWindowState(
+            historyStore: history,
+            settings: SettingsStore(defaults: defaults),
+            brandKitStore: BrandKitStore(directory: dir.appendingPathComponent("BrandKits", isDirectory: true)),
+            clipboardStore: ClipboardHistoryStore(storageURL: nil, defaults: defaults),
+            defaults: defaults
+        )
+        return (state, history, dir)
+    }
+
+    @MainActor
+    func testTranscriptSearchAndInspectorPickUpAttachedAndReplacedTranscripts() throws {
+        let (state, history, dir) = makeShellState("TranscriptCache")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let img = CaptureEngine.makeSyntheticImage(width: 64, height: 64, label: "V")
+        let videoURL = dir.appendingPathComponent("interview.mp4")
+        try Data("video-stub".utf8).write(to: videoURL)
+        let item = history.recordExistingMedia(poster: img, fileURL: videoURL, title: "Interview", mediaType: .video)
+        let videoMTime = try FileManager.default.attributesOfItem(atPath: videoURL.path)[.modificationDate] as? Date
+
+        // 1. Cache a miss before any transcript exists.
+        XCTAssertNil(state.cachedTranscriptText(for: item))
+
+        // 2. Attach a transcript to the sidecar without touching the video.
+        try TakeCaptions.save([CaptionCue(start: 0, end: 1, text: "zanzibar quokka")], for: videoURL)
+        XCTAssertEqual(state.cachedTranscriptText(for: item), "zanzibar quokka")
+
+        // 3. Replace it with a source transcript in the edit project: the stale words must disappear.
+        let projectDir = CatchEditEngine.defaultProjectDirectory(for: videoURL)
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        try QAAuditFixtures.writeTranscript(words: [TranscriptWord(text: "marmalade", start: 0, end: 0.5)], source: videoURL, projectDir: projectDir)
+        try FileManager.default.removeItem(at: TakeCaptions.sidecar(for: videoURL))
+        let replaced = state.cachedTranscriptText(for: item)
+        XCTAssertEqual(replaced, "marmalade")
+        XCTAssertFalse(replaced?.contains("zanzibar") ?? false)
+
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: videoURL.path)[.modificationDate] as? Date, videoMTime,
+                       "the raw media mtime never changed, so it can't be the cache key")
+    }
+
+    @MainActor
+    func testUndoReportsOnlyItemsThatStillExist() throws {
+        let (state, history, dir) = makeShellState("UndoPurged")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let img = CaptureEngine.makeSyntheticImage(width: 64, height: 64, label: "S")
+        let png = try XCTUnwrap(CatchDocument.pngData(from: img))
+        let a = history.recordCapture(image: img, imageData: png, title: "A", mediaType: .screenshot)
+        let b = history.recordCapture(image: img, imageData: png, title: "B", mediaType: .screenshot)
+        state.selectedSection = .allCaptures
+
+        // One of two purged: undo restores exactly one and says so.
+        state.moveItemsToRecentlyDeleted([a.id, b.id])
+        history.deleteItem(id: a.id)
+        XCTAssertTrue(state.undoLastDelete())
+        XCTAssertEqual(state.selectedItemIDs, [b.id])
+        XCTAssertTrue(state.statusBannerMessage?.hasPrefix("Restored 1 item(s)") ?? false, state.statusBannerMessage ?? "")
+        XCTAssertTrue(history.items.contains { $0.id == b.id })
+
+        // Both purged: undo reports nothing restored.
+        state.moveItemsToRecentlyDeleted([b.id])
+        history.deleteItem(id: b.id)
+        XCTAssertFalse(state.undoLastDelete())
+        XCTAssertFalse(state.statusBannerMessage?.hasPrefix("Restored") ?? true)
+        XCTAssertFalse(state.canUndoDelete)
+    }
+
+    @MainActor
+    func testOlderBackgroundReloadCannotOverwriteNewerSnapshot() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("StaleReload-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let history = HistoryStore(rootDirectory: dir)
+        let img = CaptureEngine.makeSyntheticImage(width: 32, height: 32, label: "R")
+        let png = try XCTUnwrap(CatchDocument.pngData(from: img))
+        let item = history.recordCapture(image: img, imageData: png, title: "Race", mediaType: .screenshot)
+
+        // Hold a background reload's publication (snapshot still shows the item as active).
+        let held = LockedBox<(() -> Void)?>(nil)
+        history.backgroundPublishInterceptor = { release in held.value = release }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global().async {
+                history.reload()
+                cont.resume()
+            }
+        }
+        history.backgroundPublishInterceptor = nil
+
+        // A newer main-thread mutation publishes immediately.
+        history.moveToRecentlyDeleted(ids: [item.id])
+        XCTAssertTrue(history.deletedItems.contains { $0.id == item.id })
+
+        // Release the older publication; it must be discarded.
+        try XCTUnwrap(held.value)()
+        for _ in 0..<10 { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        XCTAssertTrue(history.deletedItems.contains { $0.id == item.id }, "stale snapshot must not resurrect the item")
+        XCTAssertFalse(history.items.contains { $0.id == item.id })
+    }
+}
+
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: T
+    init(_ value: T) { _value = value }
+    var value: T {
+        get { lock.lock(); defer { lock.unlock() }; return _value }
+        set { lock.lock(); _value = newValue; lock.unlock() }
+    }
+}

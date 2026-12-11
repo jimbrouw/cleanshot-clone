@@ -8,9 +8,11 @@ public enum ClipPipelineError: LocalizedError, Equatable {
     case missingCutBrief([CutBriefQuestion])
     case invalidArguments(String)
     case commandFailed(String)
+    case noSpeechDetected(String)
 
     public var errorDescription: String? {
         switch self {
+        case .noSpeechDetected(let msg): return msg
         case .planNotFound(let msg): return msg
         case .noApprovedClips(let msg): return msg
         case .missingTranscript(let msg): return msg
@@ -91,6 +93,18 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         return try decoder.decode(ClipBatchRenderSummary.self, from: Data(contentsOf: url))
     }
 
+    /// Loads state + plan with one shared, verified source frame rate so XMEML, the Premiere CSV/MD
+    /// and the EDL never disagree (e.g. a plan scored before the project's 29.97 rate was repaired).
+    func loadFrameRateSyncedPlan(projectDir: URL) throws -> (CatchEditProjectState, EpisodeClipPlan) {
+        let state = try editEngine.repairSourceFrameRateIfNeeded(projectDir: projectDir)
+        var plan = try loadClipPlan(in: projectDir)
+        if !CatchEditEngine.frameRatesEquivalent(plan.sourceFPS, state.fps) {
+            plan.sourceFPS = state.fps
+            try saveClipPlan(plan, in: projectDir)
+        }
+        return (state, plan)
+    }
+
     // MARK: - 1. Local Offline Moment Scorer
 
     public func scoreMoments(
@@ -102,18 +116,25 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         searchWindowMs: Double = 200.0,
         skipBrief: Bool = false
     ) throws -> EpisodeClipPlan {
-        let state = try editEngine.loadState(in: projectDir)
+        let state = try editEngine.repairSourceFrameRateIfNeeded(projectDir: projectDir)
         let sourceTranscriptURL = CatchEditEngine.sourceTranscriptURL(in: projectDir)
-        let transcript: CatchTranscriptDocument
+        let rawTranscript: CatchTranscriptDocument
         if let loaded = try? editEngine.loadTranscript(at: sourceTranscriptURL), !loaded.words.isEmpty {
-            transcript = loaded
+            rawTranscript = loaded
         } else {
             let generated = try editEngine.transcribeTake(projectDir: projectDir, engine: "auto")
-            transcript = generated.transcript
+            rawTranscript = generated.transcript
         }
 
-        guard !transcript.words.isEmpty else {
+        guard !rawTranscript.words.isEmpty else {
             throw ClipPipelineError.missingTranscript("Transcript contains no timed words to score.")
+        }
+        // Detect absent speech before ranking: silence markers such as `[BLANK_AUDIO]` (even when a
+        // transcriber split them into fragments) must never become an approved clip.
+        var transcript = rawTranscript
+        transcript.words = CatchEditEngine.speechWords(rawTranscript.words)
+        guard !transcript.words.isEmpty else {
+            throw ClipPipelineError.noSpeechDetected("No speech was detected in this episode, so there are no clip candidates. If it does have dialogue, attach a transcript (SRT, VTT, TXT or JSON).")
         }
 
         let memory = ProjectMemoryStore.load(in: projectDir)
@@ -232,6 +253,11 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                 searchWindowMs: searchWindowMs
             )
             let clipID = String(format: "clip-%02d", idx + 1)
+            var reasons = item.reasons
+            let snappedDuration = snapped.snappedEnd - snapped.snappedStart
+            if snappedDuration + 1e-3 < resolvedMinDuration {
+                reasons.append(String(format: "Short-episode exception: %.1fs is below the %.0fs minimum", snappedDuration, resolvedMinDuration))
+            }
             return ClipCandidate(
                 id: clipID,
                 title: item.title,
@@ -243,7 +269,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                 tightBoundaryWarning: snapped.tightBoundaryWarning,
                 tightBoundaryNote: snapped.note,
                 score: (item.score * 10).rounded() / 10,
-                reasons: item.reasons,
+                reasons: reasons,
                 approved: true,
                 cropMode: nil,
                 aspectRatios: ["9:16"]
@@ -799,8 +825,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         destinationDir: URL
     ) throws -> ClipDeliverablesBundle {
         let dest = try ExternalMediaImporter.validateSafeFileURL(destinationDir.path)
-        let state = try editEngine.loadState(in: projectDir)
-        let plan = try loadClipPlan(in: projectDir)
+        let (state, plan) = try loadFrameRateSyncedPlan(projectDir: projectDir)
         let summary = try loadRenderSummary(in: projectDir)
 
         let fm = FileManager.default
@@ -966,8 +991,7 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         sequenceName: String? = nil
     ) throws -> URL {
         let safeDest = try ExternalMediaImporter.validateSafeFileURL(destination.path)
-        let state = try editEngine.loadState(in: projectDir)
-        let plan = try loadClipPlan(in: projectDir)
+        let (state, plan) = try loadFrameRateSyncedPlan(projectDir: projectDir)
 
         let videoPath = state.streams.screen ?? state.streams.composite ?? state.streams.camera ?? state.streams.primary
         let videoURL = URL(fileURLWithPath: videoPath).standardizedFileURL
@@ -975,21 +999,28 @@ public final class ClipPipelineEngine: @unchecked Sendable {
         let audioURL = URL(fileURLWithPath: audioPath).standardizedFileURL
 
         let videoProbe = ExternalMediaImporter.probeMedia(at: videoURL, runtime: runtime, executor: executor)
+        // A probe that found neither stream nor duration failed; only then fall back to assumptions.
+        // An empty stream list from a successful probe means the stream is genuinely absent.
+        let videoProbeSucceeded = videoProbe.hasVideo || videoProbe.hasAudio || videoProbe.durationSeconds > 0
+        let sharedAudio = audioURL == videoURL
+        let videoHasVideo = videoProbeSucceeded ? videoProbe.hasVideo : true
+        let videoHasAudio = videoProbeSucceeded ? videoProbe.hasAudio : sharedAudio
         let videoSource = XMEMLMediaSource(
             url: videoURL,
             durationSeconds: max(videoProbe.durationSeconds, state.sourceDuration),
             width: videoProbe.width ?? state.width,
             height: videoProbe.height ?? state.height,
-            fps: videoProbe.fps ?? plan.sourceFPS,
-            hasVideo: videoProbe.hasVideo || true,
-            hasAudio: videoProbe.hasAudio || (audioURL == videoURL),
+            fps: videoProbe.fps.map(CatchEditEngine.canonicalFrameRate) ?? plan.sourceFPS,
+            hasVideo: videoHasVideo,
+            hasAudio: videoHasAudio,
             sampleRate: videoProbe.sampleRate ?? 48_000,
             channels: videoProbe.channels ?? 2
         )
 
         let audioSource: XMEMLMediaSource?
-        if audioURL != videoURL && FileManager.default.fileExists(atPath: audioURL.path) {
+        if !sharedAudio && FileManager.default.fileExists(atPath: audioURL.path) {
             let audioProbe = ExternalMediaImporter.probeMedia(at: audioURL, runtime: runtime, executor: executor)
+            let audioProbeSucceeded = audioProbe.hasVideo || audioProbe.hasAudio || audioProbe.durationSeconds > 0
             audioSource = XMEMLMediaSource(
                 url: audioURL,
                 durationSeconds: max(audioProbe.durationSeconds, state.sourceDuration),
@@ -997,12 +1028,16 @@ public final class ClipPipelineEngine: @unchecked Sendable {
                 height: videoSource.height,
                 fps: plan.sourceFPS,
                 hasVideo: false,
-                hasAudio: true,
+                hasAudio: audioProbeSucceeded ? audioProbe.hasAudio : true,
                 sampleRate: audioProbe.sampleRate ?? 48_000,
                 channels: audioProbe.channels ?? 1
             )
         } else {
             audioSource = nil
+        }
+
+        guard videoSource.hasVideo || videoSource.hasAudio || (audioSource?.hasAudio ?? false) else {
+            throw ClipPipelineError.invalidArguments("\(videoURL.lastPathComponent) has no video or audio stream to reference in XML.")
         }
 
         let xml = try XMEMLExporter.export(

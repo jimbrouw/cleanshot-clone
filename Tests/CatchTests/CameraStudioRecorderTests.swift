@@ -1000,6 +1000,43 @@ final class CameraStudioRecorderTests: XCTestCase {
         XCTAssertFalse(CMSampleBufferGetDecodeTimeStamp(rebased).isValid)
     }
 
+    /// Returns a controlled diagnostic (instead of letting `add(_:)` raise an uncatchable
+    /// NSInvalidArgumentException) when this host cannot encode the requested input.
+    static func encoderUnavailableDiagnostic(writer: AVAssetWriter, input: AVAssetWriterInput) -> String? {
+        guard writer.canAdd(input) else {
+            let format = (input.outputSettings?[AVFormatIDKey] as? NSNumber).map { String(format: "0x%08x", $0.uint32Value) } ?? "unknown"
+            return "Encoder unavailable on this host: \(input.mediaType.rawValue) format \(format) cannot be added to \(writer.outputFileType.rawValue). Run on a host with a working AAC encoder for full coverage."
+        }
+        return nil
+    }
+
+    func testUnavailableEncoderProducesControlledDiagnosticInsteadOfAbort() throws {
+        // Any input the writer refuses stands in for an unavailable encoder: here the writer has
+        // already started, so `add(_:)` would raise NSInvalidArgumentException and abort XCTest.
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("CatchEncoderGate-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64
+        ])
+        XCTAssertNil(Self.encoderUnavailableDiagnostic(writer: writer, input: video))
+        writer.add(video)
+        XCTAssertTrue(writer.startWriting())
+        let lateAudio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 1
+        ])
+        let diagnostic = Self.encoderUnavailableDiagnostic(writer: writer, input: lateAudio)
+        XCTAssertNotNil(diagnostic)
+        XCTAssertTrue(diagnostic?.contains("Encoder unavailable") ?? false)
+        writer.cancelWriting()
+        // Reaching this line proves the gate prevented an Objective-C exception that would abort XCTest,
+        // so the following test case still runs.
+    }
+
     func testCameraTrackWriterAndWAVStemSanitizeUnknownAudioChannelLayoutAndContinuityVideoTiming() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("CatchUnknownLayout-\(UUID().uuidString)", isDirectory: true)
@@ -1008,6 +1045,8 @@ final class CameraStudioRecorderTests: XCTestCase {
 
         // First prove that raw AVAssetWriter fails with AVFoundationErrorDomain -11800 / OSStatus 560360820
         // when fed kAudioChannelLayoutTag_Unknown without sanitization.
+        // `AVAssetWriter.add(_:)` raises an Objective-C exception (which aborts the whole XCTest process)
+        // when the AAC encoder is unavailable on this host, so the negative control is gated on `canAdd`.
         let rawURL = tempDir.appendingPathComponent("raw-fail.mp4")
         let rawWriter = try AVAssetWriter(outputURL: rawURL, fileType: .mp4)
         let rawAudioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
@@ -1017,6 +1056,9 @@ final class CameraStudioRecorderTests: XCTestCase {
             AVEncoderBitRateKey: 160_000
         ])
         rawAudioInput.expectsMediaDataInRealTime = true
+        if let unavailable = Self.encoderUnavailableDiagnostic(writer: rawWriter, input: rawAudioInput) {
+            throw XCTSkip(unavailable)
+        }
         rawWriter.add(rawAudioInput)
         XCTAssertTrue(rawWriter.startWriting())
         rawWriter.startSession(atSourceTime: .zero)

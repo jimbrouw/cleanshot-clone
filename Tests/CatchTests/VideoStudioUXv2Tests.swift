@@ -101,7 +101,8 @@ final class VideoStudioUXv2Tests: XCTestCase {
                 customInstructions: "Tighten opener and punch in on hook.",
                 openRevisionNotes: [sampleNote],
                 isRevisionRound: true,
-                revisionFrameGrabPaths: [sampleNote.id: "/tmp/grab-f216.png"]
+                revisionFrameGrabPaths: [sampleNote.id: "/tmp/grab-f216.png"],
+                pythonExecutablePath: "/opt/homebrew/bin/python3"
             ))
 
             XCTAssertTrue(prompt.contains("Stage 6 Revision Round"))
@@ -639,5 +640,105 @@ final class VideoStudioUXv2Tests: XCTestCase {
             XCTFail("Expected cancelled job state, got \(controller.jobState)")
         }
         XCTAssertEqual(try TakeMediaStamp.from(url: takeURL, requireMP4: true), rawStampBefore)
+    }
+}
+
+// MARK: - QA Audit 2026-12-11 Regression (P2-8 configured Python runtime)
+
+extension VideoStudioUXv2Tests {
+    func testExternalAgentPromptUsesConfiguredPythonAndRoundTripsQuotedPaths() throws {
+        let python = "/opt/My Tools/py \"3.12\"/bin/python3"
+        let script = "/opt/Catch Scripts/it's \"quoted\"/catch-studio-mcp.py"
+        let prompt = SkillLaneCatalog.buildStructuredPrompt(context: SkillEditPromptContext(
+            lane: SkillLaneCatalog.lane(for: .podcastHookSplitter),
+            takeURL: URL(fileURLWithPath: "/tmp/demo-take.mp4"),
+            projectDir: URL(fileURLWithPath: "/tmp/demo-take.catch-edit"),
+            mcpScriptPath: script,
+            pythonExecutablePath: python
+        ))
+        XCTAssertFalse(prompt.contains("/opt/homebrew/bin/python3"))
+        let jsonBlock = try XCTUnwrap(prompt.components(separatedBy: "```json\n").dropFirst().first?.components(separatedBy: "\n```").first)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonBlock.utf8)) as? [String: Any])
+        let server = try XCTUnwrap((parsed["mcpServers"] as? [String: Any])?["catch-studio"] as? [String: Any])
+        XCTAssertEqual(server["command"] as? String, python)
+        XCTAssertEqual(server["args"] as? [String], [script])
+
+        // No validated runtime: the prompt surfaces that instead of handing off a broken config.
+        let unavailable = SkillLaneCatalog.buildStructuredPrompt(context: SkillEditPromptContext(
+            lane: SkillLaneCatalog.lane(for: .podcastHookSplitter),
+            takeURL: URL(fileURLWithPath: "/tmp/demo-take.mp4"),
+            projectDir: URL(fileURLWithPath: "/tmp/demo-take.catch-edit"),
+            mcpScriptPath: script
+        ))
+        XCTAssertFalse(unavailable.contains("\"mcpServers\""))
+        XCTAssertTrue(unavailable.contains("no validated Python 3 runtime"))
+    }
+}
+
+// MARK: - Gemini CLI as a Skill Edit agent
+
+extension VideoStudioUXv2Tests {
+    @MainActor
+    func testGeminiCLIIsDetectedSelectableAndRunsSkillEditHeadlessly() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchGeminiRunner-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let fakeGemini = tmp.appendingPathComponent("gemini")
+        let argsLog = tmp.appendingPathComponent("gemini-args.txt")
+        let takeURL = tmp.appendingPathComponent("Take.mp4")
+        let renderFixture = tmp.appendingPathComponent("render-fixture.mp4")
+        try await writeSyntheticMP4(to: takeURL, width: 640, height: 360, durationSeconds: 2.0)
+        try await writeSyntheticMP4(to: renderFixture, width: 640, height: 360, durationSeconds: 2.0)
+        try """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then
+          echo "0.20.0"
+          exit 0
+        fi
+        for a in "$@"; do printf '%s\\n' "$a" >> "\(argsLog.path)"; done
+        mkdir -p "$CATCH_PROJECT_DIR/renders"
+        cp "\(renderFixture.path)" "$CATCH_PROJECT_DIR/renders/v1.mp4"
+        echo "gemini: rendered v1.mp4"
+        """.write(to: fakeGemini, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeGemini.path)
+
+        var overrides = VideoEditingRuntimeOverrides()
+        overrides[.gemini] = fakeGemini.path
+        XCTAssertEqual(overrides.geminiPath, fakeGemini.path)
+        // Settings persistence round-trip (older saved overrides without geminiPath still decode).
+        let decoded = try JSONDecoder().decode(VideoEditingRuntimeOverrides.self, from: JSONEncoder().encode(overrides))
+        XCTAssertEqual(decoded[.gemini], fakeGemini.path)
+        XCTAssertNil(try JSONDecoder().decode(VideoEditingRuntimeOverrides.self, from: Data(#"{"codexPath":"/x"}"#.utf8))[.gemini])
+
+        let frozen = overrides
+        let runtime = LocalMacVideoEditingRuntime(overridesProvider: { frozen })
+        let resolved = runtime.resolve(.gemini)
+        XCTAssertTrue(resolved.isAvailable)
+        XCTAssertEqual(resolved.source, .settingsOverride)
+        XCTAssertTrue(runtime.availableAgentCLIs().contains { $0.toolID == .gemini })
+        XCTAssertEqual(runtime.preferredAgentCLI(preferred: .gemini)?.toolID, .gemini)
+        let check = try XCTUnwrap(runtime.diagnose().checks.first { $0.id == .gemini })
+        XCTAssertTrue(check.isAvailable)
+        XCTAssertEqual(check.displayName, "Gemini CLI")
+
+        let controller = HyperFramesEditController(
+            bundle: RecordedTakeBundle(primaryVideoURL: takeURL),
+            runtime: runtime,
+            historyStore: HistoryStore(rootDirectory: tmp.appendingPathComponent("History", isDirectory: true))
+        )
+        controller.selectedSkillLane = .brandedAdEdit
+        controller.preferredAgentCLI = .gemini
+        XCTAssertEqual(controller.resolvedAgentCLI?.toolID, .gemini)
+
+        await controller.runSkillEditAndWait(enableBridgeAndSelect: false)
+        XCTAssertEqual(controller.selectedVersion, .editedVersion("v1"))
+        XCTAssertTrue(controller.jobLogs.contains { $0.contains("gemini: rendered v1.mp4") })
+
+        let args = try String(contentsOf: argsLog, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(args.first, "-p", "Gemini must run one prompt headlessly")
+        XCTAssertTrue(args.contains("--approval-mode"))
+        XCTAssertTrue(args.contains("auto_edit"))
+        XCTAssertFalse(args.contains("--yolo"), "shell commands must not be auto-approved")
     }
 }

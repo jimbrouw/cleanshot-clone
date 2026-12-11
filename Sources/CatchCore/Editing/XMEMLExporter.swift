@@ -325,6 +325,14 @@ public enum XMEMLExporter {
             }
 
             let totalDurationFrames = max(1, timelineCursor)
+            // Only declare a picture track when the referenced source actually has one.
+            let videoTrackXML: String = videoSource.hasVideo ? """
+                    <track>
+            \(videoItemsXML.joined(separator: "\n"))
+                      <enabled>TRUE</enabled>
+                      <locked>FALSE</locked>
+                    </track>
+            """ : ""
             let audioTracksBlock: String
             if audioChannelCount > 0 {
                 let tracksXML = audioTrackItemsXML.enumerated().map { idx, items in
@@ -385,11 +393,7 @@ public enum XMEMLExporter {
                         <fielddominance>none</fielddominance>
                       </samplecharacteristics>
                     </format>
-                    <track>
-            \(videoItemsXML.joined(separator: "\n"))
-                      <enabled>TRUE</enabled>
-                      <locked>FALSE</locked>
-                    </track>
+            \(videoTrackXML)
                   </video>
             \(audioTracksBlock)
                 </media>

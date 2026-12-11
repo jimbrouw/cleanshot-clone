@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreMedia
 import CoreVideo
@@ -469,5 +470,77 @@ final class HyperFramesReviewUITests: XCTestCase {
             controller.removeFrameMarker(id)
         }
         XCTAssertEqual(controller.frameMarkers.count, 3)
+    }
+}
+
+// MARK: - QA Audit 2026-12-11 Regressions (P1-3 failed cut staging, P2-4 window release)
+
+extension HyperFramesReviewUITests {
+    func testFailedCutRenderThrowsKeepsPreviousStagedBytesAndCreatesNoReadyVersion() async throws {
+        let root = try QAAuditFixtures.makeTempDir("failed-cut")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let take = root.appendingPathComponent("take.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: take, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 90)
+
+        let runtime = QAFakeRuntime()
+        runtime.overrides[.ffmpeg] = ResolvedRuntimeTool(toolID: .ffmpeg, path: "/fake/ffmpeg", source: .settingsOverride, isAvailable: true)
+        let executor = QARecordingExecutor { executable, arguments in
+            if executable == "/fake/ffmpeg" {
+                return RuntimeProbeOutput(exitCode: 1, stdout: "", stderr: "forced trim/concat failure")
+            }
+            return ProcessEditCommandExecutor().execute(executable: executable, arguments: arguments, workingDirectory: nil, environment: [:], timeoutSeconds: 30)
+        }
+        let engine = CatchEditEngine(runtime: runtime, executor: executor)
+        let (state, _) = try engine.initEditProject(takeURL: take)
+        let dir = URL(fileURLWithPath: state.projectDir, isDirectory: true)
+        let staged = CatchEditEngine.compositionDirURL(in: dir).appendingPathComponent("media/screen.mp4")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+        let stagedHashBefore = try QAAuditFixtures.sha256(staged)
+        let stagedInodeBefore = QAAuditFixtures.inode(staged)
+
+        XCTAssertThrowsError(try engine.cutByTranscript(projectDir: dir, removeRanges: [(start: 1.0, end: 2.0, reason: "test")])) { error in
+            guard case CatchEditError.commandFailed(let message) = error else {
+                return XCTFail("Expected commandFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("uncut source was not staged"))
+        }
+        XCTAssertTrue(executor.calls.contains { $0.executable == "/fake/ffmpeg" }, "the trim executor must have been attempted")
+        XCTAssertEqual(try QAAuditFixtures.sha256(staged), stagedHashBefore, "last staged output must survive")
+        XCTAssertEqual(QAAuditFixtures.inode(staged), stagedInodeBefore)
+
+        // Rendering must stop before producing a version while the cut cannot be applied.
+        XCTAssertThrowsError(try engine.renderTake(projectDir: dir, version: "v1", dryRun: true))
+        let renders = (try? FileManager.default.contentsOfDirectory(atPath: CatchEditEngine.rendersDirURL(in: dir).path)) ?? []
+        XCTAssertFalse(renders.contains { $0.hasSuffix(".mp4") })
+    }
+
+    @MainActor
+    func testClosingReviewStudioReleasesWindowAndStopsPlaybackWithoutOpeningAnother() async throws {
+        let root = try QAAuditFixtures.makeTempDir("review-close")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let take = root.appendingPathComponent("review.mp4")
+        try await QAAuditFixtures.writeVideoOnlyMP4(to: take, frameDuration: CMTime(value: 1, timescale: 30), frameCount: 30)
+
+        let controller = TakeReviewWindowController()
+        weak var weakWindow: NSWindow?
+        weak var weakModel: TakeReviewModel?
+        var player: AVPlayer?
+        autoreleasepool {
+            let (window, model) = controller.makeWindow(bundle: TakeReviewWindowController.discoverBundle(for: take))
+            weakWindow = window
+            weakModel = model
+            player = model.player
+            model.player.play()
+            XCTAssertEqual(controller.retainedWindowCount, 1)
+            window.close()
+        }
+        for _ in 0..<50 where weakWindow != nil || weakModel != nil {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            await Task.yield()
+        }
+        XCTAssertEqual(controller.retainedWindowCount, 0, "closed window must be dropped immediately")
+        XCTAssertEqual(player?.rate ?? 0, 0, "playback must stop on close")
+        XCTAssertNil(weakModel, "review model must be released after close")
+        XCTAssertNil(weakWindow, "review window must be released after close")
     }
 }

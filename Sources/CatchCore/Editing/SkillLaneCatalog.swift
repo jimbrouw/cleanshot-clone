@@ -62,6 +62,8 @@ public struct SkillEditPromptContext: Sendable {
     public let projectMemory: ProjectMemory?
     public let mcpScriptPath: String?
     public let mcpSocketPath: String
+    /// Validated Python interpreter from Video Studio Settings / runtime resolution (nil = unavailable).
+    public let pythonExecutablePath: String?
 
     public init(
         lane: SkillLaneDefinition,
@@ -78,7 +80,8 @@ public struct SkillEditPromptContext: Sendable {
         revisionFrameGrabPaths: [String: String] = [:],
         projectMemory: ProjectMemory? = nil,
         mcpScriptPath: String? = nil,
-        mcpSocketPath: String = "/tmp/catch-studio-\(getuid())/bridge.sock"
+        mcpSocketPath: String = "/tmp/catch-studio-\(getuid())/bridge.sock",
+        pythonExecutablePath: String? = nil
     ) {
         self.lane = lane
         self.takeURL = takeURL
@@ -95,6 +98,8 @@ public struct SkillEditPromptContext: Sendable {
         self.projectMemory = projectMemory
         self.mcpScriptPath = mcpScriptPath ?? Self.resolveDefaultMCPScriptPath(toolkitRoot: toolkitRoot)
         self.mcpSocketPath = mcpSocketPath
+        let trimmedPython = pythonExecutablePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.pythonExecutablePath = (trimmedPython?.isEmpty ?? true) ? nil : trimmedPython
     }
 
     public static func resolveDefaultMCPScriptPath(toolkitRoot: URL?) -> String? {
@@ -279,7 +284,7 @@ public enum SkillLaneCatalog {
         return missing
     }
 
-    /// Builds a structured prompt for local agent CLIs (`claude`, `codex`) or external IDE handoff,
+    /// Builds a structured prompt for local agent CLIs (`claude`, `codex`, `gemini`) or external IDE handoff,
     /// injecting `catch-studio` MCP tools, exact `SKILL.md` paths, Brand Kit, Reference Reel,
     /// crop preference, and open revision notes + frame grabs.
     public static func buildStructuredPrompt(context: SkillEditPromptContext) -> String {
@@ -410,17 +415,14 @@ public enum SkillLaneCatalog {
         lines.append("## Catch Studio MCP Configuration")
         let mcpScript = context.mcpScriptPath ?? "scripts/catch-studio-mcp.py"
         lines.append("- Bridge Socket: `\(context.mcpSocketPath)`")
-        lines.append("- MCP Server Entry (`catch-studio`):")
-        lines.append("```json")
-        lines.append("{")
-        lines.append("  \"mcpServers\": {")
-        lines.append("    \"catch-studio\": {")
-        lines.append("      \"command\": \"/opt/homebrew/bin/python3\",")
-        lines.append("      \"args\": [\"\(mcpScript)\"]")
-        lines.append("    }")
-        lines.append("  }")
-        lines.append("}")
-        lines.append("```")
+        if let python = context.pythonExecutablePath {
+            lines.append("- MCP Server Entry (`catch-studio`):")
+            lines.append("```json")
+            lines.append(Self.mcpServerConfigJSON(pythonExecutable: python, scriptPath: mcpScript))
+            lines.append("```")
+        } else {
+            lines.append("- MCP Server Entry (`catch-studio`): unavailable — no validated Python 3 runtime is configured. Set the Python path in Catch Settings › Video Studio (Runtime Doctor) before connecting the `catch-studio` MCP server.")
+        }
 
         lines.append("")
         lines.append("## Execution Contract")
@@ -428,5 +430,23 @@ public enum SkillLaneCatalog {
         lines.append("2. Use `catch-studio` MCP tools (`selected_take`, `init_edit_project`, `transcribe_take`, `cut_by_transcript` / `tighten_pauses`, `set_layout_and_framing`, `add_zoom`, `add_callout`, `set_captions`, `add_motion_graphics`, `render_take`, `qa_take`, `import_edited_take`, `open_review`).")
         lines.append("3. Render to a NEW immutable versioned file (`renders/vN.mp4`), run 4-layer `tools/video-qa`, and call `import_edited_take` so Catch switches playback to the new version automatically.")
         return lines.joined(separator: "\n")
+    }
+
+    /// JSON-encodes the `catch-studio` MCP server entry so interpreter and script paths containing
+    /// spaces, quotes or backslashes round-trip exactly.
+    public static func mcpServerConfigJSON(pythonExecutable: String, scriptPath: String) -> String {
+        let object: [String: Any] = [
+            "mcpServers": [
+                "catch-studio": [
+                    "command": pythonExecutable,
+                    "args": [scriptPath]
+                ]
+            ]
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
     }
 }

@@ -235,3 +235,33 @@ final class VideoEditingRuntimeTests: XCTestCase {
         XCTAssertEqual(resolvedQA.source, .bundled)
     }
 }
+
+// MARK: - QA Audit 2026-12-11 Regressions (P1-4 pipe drain)
+
+extension VideoEditingRuntimeTests {
+    func testProberDrainsOutputBeyondPipeCapacityOnBothStreams() {
+        // ~3 MiB to each stream, far beyond the 64 KiB pipe buffer, then end markers.
+        let script = """
+        head -c 3145728 /dev/zero | tr '\\0' 'o'; echo; echo END_OUT
+        head -c 3145728 /dev/zero | tr '\\0' 'e' 1>&2; echo 1>&2; echo END_ERR 1>&2
+        exit 0
+        """
+        let prober = SystemRuntimeCommandProber(timeoutSeconds: 30)
+        let started = Date()
+        let out = prober.run(executable: "/bin/sh", arguments: ["-c", script], workingDirectory: nil, environment: ["PATH": "/usr/bin:/bin"])
+        let result = try? XCTUnwrap(out, "a verbose child that exits 0 must not be reported as a timeout")
+        XCTAssertEqual(result?.exitCode, 0)
+        XCTAssertTrue(result?.stdout.hasSuffix("END_OUT") ?? false)
+        XCTAssertTrue(result?.stderr.hasSuffix("END_ERR") ?? false)
+        XCTAssertGreaterThan(result?.stdout.count ?? 0, 3_000_000)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 25)
+    }
+
+    func testProberStillTimesOutAGenuinelySlowChild() {
+        let prober = SystemRuntimeCommandProber(timeoutSeconds: 0.5)
+        let started = Date()
+        let out = prober.run(executable: "/bin/sh", arguments: ["-c", "echo started; sleep 30"], workingDirectory: nil, environment: ["PATH": "/usr/bin:/bin"])
+        XCTAssertNil(out)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 8, "timeout must reap the child and join readers promptly")
+    }
+}

@@ -26,6 +26,10 @@ public struct TakeReviewLaunchOptions: Sendable {
 public final class TakeReviewWindowController {
     public static let shared = TakeReviewWindowController()
     private var windows: [NSWindow] = []
+    private var closeObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
+
+    /// Number of Review Studio windows currently retained by the controller.
+    var retainedWindowCount: Int { windows.count }
 
     public func show(url: URL, launchOptions: TakeReviewLaunchOptions? = nil) {
         let discovered = Self.discoverBundle(for: url)
@@ -34,32 +38,62 @@ public final class TakeReviewWindowController {
 
     public func show(bundle: RecordedTakeBundle, launchOptions: TakeReviewLaunchOptions? = nil) {
         DispatchQueue.main.async {
-            let model = TakeReviewModel(bundle: bundle)
-            if let opts = launchOptions {
-                model.hyperFrames.applyLaunchOptions(
-                    lane: opts.initialLane,
-                    brandKitSlug: opts.initialBrandKitSlug,
-                    referenceReel: opts.initialReferenceReel
-                )
+            MainActor.assumeIsolated {
+                let (window, _) = self.makeWindow(bundle: bundle, launchOptions: launchOptions)
+                window.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
             }
-            let window = NSWindow(
-                contentRect: NSRect(x: 90, y: 70, width: 1320, height: 840),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                backing: .buffered,
-                defer: false
-            )
-            window.minSize = NSSize(width: 1120, height: 740)
-            window.title = "Review Studio — \(bundle.primaryVideoURL.lastPathComponent)"
-            window.toolbarStyle = .unified
-            window.collectionBehavior.insert(.fullScreenPrimary)
-            window.setFrameAutosaveName("CatchTakeReviewStudioWindow")
-            window.isReleasedWhenClosed = false
-            window.contentViewController = NSHostingController(rootView: TakeReviewStudioWorkspaceView(model: model, hostWindow: window))
-            self.windows.removeAll { !$0.isVisible }
-            self.windows.append(window)
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    @MainActor
+    @discardableResult
+    func makeWindow(bundle: RecordedTakeBundle, launchOptions: TakeReviewLaunchOptions? = nil) -> (NSWindow, TakeReviewModel) {
+        let model = TakeReviewModel(bundle: bundle)
+        if let opts = launchOptions {
+            model.hyperFrames.applyLaunchOptions(
+                lane: opts.initialLane,
+                brandKitSlug: opts.initialBrandKitSlug,
+                referenceReel: opts.initialReferenceReel
+            )
+        }
+        let window = NSWindow(
+            contentRect: NSRect(x: 90, y: 70, width: 1320, height: 840),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.minSize = NSSize(width: 1120, height: 740)
+        window.title = "Review Studio — \(bundle.primaryVideoURL.lastPathComponent)"
+        window.toolbarStyle = .unified
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.setFrameAutosaveName("CatchTakeReviewStudioWindow")
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: TakeReviewStudioWorkspaceView(model: model, hostWindow: window))
+        windows.removeAll { !$0.isVisible && closeObservers[ObjectIdentifier($0)] == nil }
+        windows.append(window)
+
+        // Release this specific window (and stop its playback/observers) as soon as it closes,
+        // instead of waiting for the next Review Studio to open.
+        let id = ObjectIdentifier(window)
+        closeObservers[id] = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self, weak window, weak model] _ in
+            MainActor.assumeIsolated {
+                model?.teardown()
+                guard let self else { return }
+                if let observer = self.closeObservers.removeValue(forKey: id) {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+                if let window {
+                    window.contentViewController = nil
+                    self.windows.removeAll { $0 === window }
+                }
+            }
+        }
+        return (window, model)
     }
 
     static func discoverBundle(for url: URL) -> RecordedTakeBundle {
@@ -605,6 +639,26 @@ final class TakeReviewModel: ObservableObject {
 
     deinit { if let timeObserver { player.removeTimeObserver(timeObserver) } }
 
+    /// Stops playback and removes periodic observers when the hosting window closes.
+    private(set) var isTornDown = false
+    /// The workspace view's key-down monitor, removed on teardown in case `onDisappear` never fires.
+    var keyMonitorToken: Any?
+    func teardown() {
+        guard !isTornDown else { return }
+        isTornDown = true
+        if let keyMonitorToken {
+            NSEvent.removeMonitor(keyMonitorToken)
+            self.keyMonitorToken = nil
+        }
+        player.pause()
+        comparePlayer.pause()
+        if let timeObserver {
+            player.removeTimeObserver(timeObserver)
+            self.timeObserver = nil
+        }
+        hyperFrames.onSelectPlaybackURL = nil
+    }
+
     init(
         bundle: RecordedTakeBundle,
         hyperFramesController: HyperFramesEditController? = nil
@@ -1009,7 +1063,10 @@ private struct TakeReviewStudioWorkspaceView: View {
 
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        // Weak captures: NSEvent keeps local monitors alive until removed, and `onDisappear` is not
+        // guaranteed when the window closes, so a strong capture would retain the whole Review Studio.
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak model = self.model, weak controller = self.controller, weak hostWindow = self.hostWindow] event in
+            guard let model, let controller else { return event }
             let isTargetKey: Bool
             if let host = hostWindow {
                 isTargetKey = (NSApp.keyWindow === host && host.attachedSheet == nil)
@@ -1057,12 +1114,16 @@ private struct TakeReviewStudioWorkspaceView: View {
                 return nil
             }
         }
+        keyMonitor = monitor
+        model.keyMonitorToken = monitor
     }
 
     private func removeKeyboardMonitor() {
-        if let monitor = keyMonitor {
+        // The model owns the token so a monitor is removed exactly once (teardown may have done it).
+        keyMonitor = nil
+        if let monitor = model.keyMonitorToken {
             NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
+            model.keyMonitorToken = nil
         }
     }
 }

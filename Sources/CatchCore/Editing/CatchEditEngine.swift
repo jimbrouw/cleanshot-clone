@@ -8,9 +8,15 @@ public enum CatchEditError: LocalizedError, Equatable {
     case nonDestructiveViolation(String)
     case missingRuntimeTool(String)
     case commandFailed(String)
+    /// The selected audio source has no audio stream (e.g. video-only footage).
+    case noAudioTrack(String)
+    /// A transcriber ran successfully but heard only silence / non-speech markers.
+    case noSpeechDetected(String)
 
     public var errorDescription: String? {
         switch self {
+        case .noAudioTrack(let msg): return msg
+        case .noSpeechDetected(let msg): return msg
         case .invalidTake(let msg): return msg
         case .projectNotInitialized(let msg): return msg
         case .invalidArguments(let msg): return msg
@@ -149,7 +155,7 @@ public final class CatchEditEngine: @unchecked Sendable {
     public func initEditProject(
         takeURL: URL,
         lane: String = "hyperframes",
-        fps: Double = 30.0,
+        fps: Double? = nil,
         width: Int? = nil,
         height: Int? = nil,
         name: String? = nil
@@ -162,8 +168,11 @@ public final class CatchEditEngine: @unchecked Sendable {
         let projectDir = Self.defaultProjectDirectory(for: stdTake)
         let stateURL = Self.stateFileURL(in: projectDir)
         if FileManager.default.fileExists(atPath: stateURL.path),
-           let existing = try? loadState(in: projectDir) {
-            return (existing, false)
+           (try? loadState(in: projectDir)) != nil {
+            // Existing projects keep their state, but a defaulted (non-override) frame rate is
+            // repaired from verified source metadata so NTSC sources stop exporting as 30/FALSE.
+            let repaired = try repairSourceFrameRateIfNeeded(projectDir: projectDir)
+            return (repaired, false)
         }
 
         let fm = FileManager.default
@@ -177,7 +186,19 @@ public final class CatchEditEngine: @unchecked Sendable {
         let probed = probePrimaryVideo(at: stdTake)
         let resolvedWidth = max(2, ((width ?? handoff?.streams?.screen?.width ?? probed.width ?? 1920) / 2) * 2)
         let resolvedHeight = max(2, ((height ?? handoff?.streams?.screen?.height ?? probed.height ?? 1080) / 2) * 2)
-        let resolvedFPS = max(15.0, min(60.0, fps))
+        let detectedFPS = Self.detectSourceFrameRate(handoff: handoff, probedFPS: probed.fps)
+        let resolvedFPS: Double
+        let fpsSource: String
+        if let override = fps, override.isFinite, override > 0 {
+            resolvedFPS = Self.canonicalFrameRate(max(15.0, min(60.0, override)))
+            fpsSource = "override"
+        } else if let detectedFPS {
+            resolvedFPS = detectedFPS
+            fpsSource = "source"
+        } else {
+            resolvedFPS = 30.0
+            fpsSource = "default"
+        }
         let resolvedDuration = max(0.1, handoff?.timing?.duration_seconds ?? probed.duration ?? 10.0)
         let takeName = name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? Self.takeBaseName(for: stdTake)
 
@@ -199,7 +220,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             defaultLayout = "screen_only"
         }
 
-        let state = CatchEditProjectState(
+        var state = CatchEditProjectState(
             takeID: handoff?.take_id ?? UUID().uuidString,
             name: takeName,
             lane: lane,
@@ -212,6 +233,7 @@ public final class CatchEditEngine: @unchecked Sendable {
             streams: streams,
             framing: CatchFramingConfig(defaultLayout: defaultLayout)
         )
+        state.fpsSource = fpsSource
 
         // Initialize durable `editor.py` project.json when Python + toolkit are available
         initializeEditorPyProject(projectDir: projectDir, name: takeName, streams: streams)
@@ -223,6 +245,60 @@ public final class CatchEditEngine: @unchecked Sendable {
 
         try? TakeHandoffStore.linkEditProject(for: stdTake, projectDirName: projectDir.lastPathComponent)
         return (state, true)
+    }
+
+    /// Re-derives the source frame rate for projects whose `fps` was never explicitly requested
+    /// (legacy defaulted 30 fps, or a stale source probe). Intentional overrides are never retimed.
+    /// EDL cuts are stored in source seconds, so only the declared rate changes.
+    @discardableResult
+    public func repairSourceFrameRateIfNeeded(projectDir: URL) throws -> CatchEditProjectState {
+        var state = try loadState(in: projectDir)
+        guard state.fpsSource != "override" else { return state }
+        let takeURL = URL(fileURLWithPath: state.sourceTakePath)
+        let handoff = try? TakeHandoffStore.read(for: takeURL, verifyMediaStamp: false)
+        let videoPath = state.streams.screen ?? state.streams.composite ?? state.streams.camera ?? state.streams.primary
+        let probedFPS = probePrimaryVideo(at: URL(fileURLWithPath: videoPath)).fps
+            ?? probePrimaryVideo(at: takeURL).fps
+        guard let detected = Self.detectSourceFrameRate(handoff: handoff, probedFPS: probedFPS) else {
+            return state
+        }
+        if Self.frameRatesEquivalent(state.fps, detected) && state.fpsSource == "source" {
+            return state
+        }
+        state.fps = detected
+        state.fpsSource = "source"
+        state.updatedAt = Date()
+        try saveState(state, in: projectDir)
+        if let edl = try? loadOrCreateEDL(state: state, in: projectDir), !Self.frameRatesEquivalent(edl.fps, detected) {
+            let repairedEDL = CatchEDLFile(fps: detected, sourceDuration: edl.source_duration, cuts: edl.cuts)
+            try saveEDL(repairedEDL, in: projectDir)
+        }
+        return state
+    }
+
+    /// Maps near-NTSC rates (23.976 / 29.97 / 59.94, including 2-decimal handoff values) onto their
+    /// exact rational value so every consumer (EDL, plan, CSV, XMEML) shares one timing basis.
+    public static func canonicalFrameRate(_ raw: Double) -> Double {
+        guard raw.isFinite, raw > 0 else { return 30.0 }
+        let tb = XMEMLTimebase(fps: raw)
+        if tb.ntsc { return tb.effectiveFPS }
+        return (raw * 1000).rounded() / 1000
+    }
+
+    public static func frameRatesEquivalent(_ a: Double, _ b: Double) -> Bool {
+        XMEMLTimebase(fps: a) == XMEMLTimebase(fps: b) && abs(a - b) < 0.01
+    }
+
+    static func detectSourceFrameRate(handoff: TakeHandoff?, probedFPS: Double?) -> Double? {
+        let candidates: [Double?] = [
+            handoff?.streams?.screen?.fps,
+            handoff?.streams?.camera?.fps,
+            probedFPS
+        ]
+        for case let raw? in candidates where raw.isFinite && raw >= 1 && raw <= 240 {
+            return canonicalFrameRate(raw)
+        }
+        return nil
     }
 
     // MARK: - 2. transcribe_take
@@ -1416,7 +1492,7 @@ public final class CatchEditEngine: @unchecked Sendable {
         }
 
         // 3c. Stage composition-local media (applying EDL cuts via FFmpeg when cuts exist)
-        let stagedMedia = stageCompositionMedia(
+        let stagedMedia = try stageCompositionMedia(
             state: state,
             edl: edl,
             windows: keptWindows,
@@ -1820,7 +1896,7 @@ public final class CatchEditEngine: @unchecked Sendable {
         edl: CatchEDLFile,
         windows: [KeptEDLWindow],
         compDir: URL
-    ) -> StagedCompositionMedia {
+    ) throws -> StagedCompositionMedia {
         let mediaDir = compDir.appendingPathComponent("media", isDirectory: true)
         try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
 
@@ -1873,12 +1949,22 @@ public final class CatchEditEngine: @unchecked Sendable {
             && (!cameraExists || FileManager.default.fileExists(atPath: cameraDest.path))
             && (!micExists || (micDest.map { FileManager.default.fileExists(atPath: $0.path) } ?? false))
 
-        if existingSig != signature || !expectedFilesPresent {
+        // Projects staged before zero-copy referencing hold full duplicates of uncut sources; relink them.
+        let holdsUncutDuplicate: Bool = {
+            guard !hasCuts else { return false }
+            let pairs: [(URL?, Bool, URL?)] = [(screenURL, screenExists, screenDest), (cameraURL, cameraExists, cameraDest), (micURL, micExists, micDest)]
+            return pairs.contains { src, exists, dst in
+                guard exists, let src, let dst, FileManager.default.fileExists(atPath: dst.path) else { return false }
+                return !Self.isSameFile(src, dst)
+            }
+        }()
+
+        if existingSig != signature || !expectedFilesPresent || holdsUncutDuplicate {
             let ffmpeg = runtime.resolve(.ffmpeg)
             let fpsInt = max(1, Int(round(state.fps)))
 
             if let scrSrc = screenURL, screenExists {
-                stageSingleStream(
+                try stageSingleStream(
                     source: scrSrc,
                     destination: screenDest,
                     windows: windows,
@@ -1890,7 +1976,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                 )
             }
             if let camSrc = cameraURL, cameraExists {
-                stageSingleStream(
+                try stageSingleStream(
                     source: camSrc,
                     destination: cameraDest,
                     windows: windows,
@@ -1902,7 +1988,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                 )
             }
             if let micSrc = micURL, micExists, let micOut = micDest {
-                stageSingleStream(
+                try stageSingleStream(
                     source: micSrc,
                     destination: micOut,
                     windows: windows,
@@ -1954,10 +2040,15 @@ public final class CatchEditEngine: @unchecked Sendable {
         includeAudio: Bool,
         fps: Int,
         ffmpegPath: String?
-    ) {
+    ) throws {
         let isRealMedia = mediaHasTrack(at: source, mediaType: includeVideo ? .video : .audio)
-        if hasCuts, isRealMedia, let ffmpeg = ffmpegPath, !windows.isEmpty {
-            if runFFmpegTrimConcat(
+        if hasCuts, isRealMedia {
+            // A required cut transform must never silently fall back to the uncut source:
+            // previously removed material would reappear in the staged edit.
+            guard let ffmpeg = ffmpegPath, !windows.isEmpty else {
+                throw CatchEditError.missingRuntimeTool("FFmpeg is required to apply the EDL cuts to \(source.lastPathComponent). The last staged edit was kept unchanged.")
+            }
+            guard runFFmpegTrimConcat(
                 ffmpeg: ffmpeg,
                 source: source,
                 destination: destination,
@@ -1965,12 +2056,34 @@ public final class CatchEditEngine: @unchecked Sendable {
                 includeVideo: includeVideo,
                 includeAudio: includeAudio,
                 fps: fps
-            ) {
-                return
+            ) else {
+                throw CatchEditError.commandFailed("Cut render failed for \(source.lastPathComponent). The uncut source was not staged and the last staged edit was kept unchanged.")
             }
+            return
         }
-        try? FileManager.default.removeItem(at: destination)
-        try? FileManager.default.copyItem(at: source, to: destination)
+        try Self.referenceSourceWithoutDuplicating(source, at: destination)
+    }
+
+    /// Places an uncut source at `destination` without duplicating its bytes: a hard link (same inode,
+    /// so HyperFrames' realpath containment check still passes) or, across volumes, an APFS clone.
+    /// Staged outputs are only ever replaced by unlink + move, never written in place, so the
+    /// external original can't be modified through the link.
+    static func isSameFile(_ a: URL, _ b: URL) -> Bool {
+        var sa = stat(), sb = stat()
+        guard stat(a.path, &sa) == 0, stat(b.path, &sb) == 0 else { return false }
+        return sa.st_ino == sb.st_ino && sa.st_dev == sb.st_dev
+    }
+
+    static func referenceSourceWithoutDuplicating(_ source: URL, at destination: URL) throws {
+        let fm = FileManager.default
+        if isSameFile(source, destination) { return }
+        try? fm.removeItem(at: destination)
+        do {
+            try fm.linkItem(at: source, to: destination)
+        } catch {
+            // Different volume: FileManager.copyItem clones on APFS (no extra data blocks).
+            try fm.copyItem(at: source, to: destination)
+        }
     }
 
     /// Builds the FFmpeg arguments for EDL trim+concat staging.
@@ -2284,6 +2397,21 @@ public final class CatchEditEngine: @unchecked Sendable {
             throw CatchEditError.invalidArguments("No Catch captions sidecar found for \(primaryTakeURL.lastPathComponent).")
         }
 
+        // 1b. Unsuitable input is not a missing toolchain: video-only media can't be transcribed.
+        let audioURL = URL(fileURLWithPath: audioSourcePath)
+        if Self.isReadableMediaWithoutAudio(audioURL) {
+            if requestedEngine == "auto", let cues = TakeCaptions.load(for: primaryTakeURL), !cues.isEmpty {
+                return CatchTranscriptDocument(
+                    engine: "captions_sidecar",
+                    language: language,
+                    sourceAudioPath: audioSourcePath,
+                    words: Self.expandCuesToWords(cues)
+                )
+            }
+            throw CatchEditError.noAudioTrack("\(audioURL.lastPathComponent) has no audio track, so there is nothing to transcribe. Attach a transcript (SRT, VTT, TXT or JSON), or choose media that has an audio track.")
+        }
+        var engineRanWithoutSpeech = false
+
         // 2. Try `npx hyperframes transcribe` when requested or in auto mode
         if requestedEngine == "hyperframes" || requestedEngine == "auto" {
             let hf = runtime.resolve(.hyperframes)
@@ -2298,14 +2426,16 @@ public final class CatchEditEngine: @unchecked Sendable {
                     environment: runtime.subprocessEnvironment(),
                     timeoutSeconds: 180
                 ), proc.exitCode == 0 {
-                    if let data = (try? Data(contentsOf: outFile)) ?? proc.stdout.data(using: .utf8),
-                       let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
-                        return CatchTranscriptDocument(
-                            engine: "hyperframes",
-                            language: language,
-                            sourceAudioPath: audioSourcePath,
-                            words: parsed
-                        )
+                    if let data = (try? Data(contentsOf: outFile)) ?? proc.stdout.data(using: .utf8) {
+                        if let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
+                            return CatchTranscriptDocument(
+                                engine: "hyperframes",
+                                language: language,
+                                sourceAudioPath: audioSourcePath,
+                                words: parsed
+                            )
+                        }
+                        if (try? JSONSerialization.jsonObject(with: data)) != nil { engineRanWithoutSpeech = true }
                     }
                 }
                 if requestedEngine == "hyperframes" {
@@ -2358,14 +2488,16 @@ public final class CatchEditEngine: @unchecked Sendable {
                     workingDirectory: projectDir,
                     environment: env,
                     timeoutSeconds: 300
-                ), proc.exitCode == 0, let data = try? Data(contentsOf: jsonOut),
-                   let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
-                    return CatchTranscriptDocument(
-                        engine: "whisper-cli",
-                        language: language,
-                        sourceAudioPath: audioSourcePath,
-                        words: parsed
-                    )
+                ), proc.exitCode == 0, let data = try? Data(contentsOf: jsonOut) {
+                    if let parsed = Self.parseWhisperWords(from: data), !parsed.isEmpty {
+                        return CatchTranscriptDocument(
+                            engine: "whisper-cli",
+                            language: language,
+                            sourceAudioPath: audioSourcePath,
+                            words: parsed
+                        )
+                    }
+                    if (try? JSONSerialization.jsonObject(with: data)) != nil { engineRanWithoutSpeech = true }
                 }
                 if requestedEngine == "whisper" {
                     throw CatchEditError.commandFailed("whisper-cli did not produce word timestamps.")
@@ -2385,7 +2517,76 @@ public final class CatchEditEngine: @unchecked Sendable {
             )
         }
 
+        if engineRanWithoutSpeech {
+            throw CatchEditError.noSpeechDetected("No speech was detected in \(audioURL.lastPathComponent). If this episode does have dialogue, attach a transcript (SRT, VTT, TXT or JSON).")
+        }
         throw CatchEditError.missingRuntimeTool("No transcription engine produced output. Install whisper-cli + WHISPER_MODEL, configure HyperFrames, or generate Catch captions first.")
+    }
+
+    /// True only when AVFoundation can read the container's tracks and none of them is audio,
+    /// so unreadable containers (e.g. MKV) still fall through to the transcribers.
+    static func isReadableMediaWithoutAudio(_ url: URL) -> Bool {
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let asset = AVURLAsset(url: url)
+        let tracks = asset.tracks
+        guard !tracks.isEmpty else { return false }
+        return !tracks.contains { $0.mediaType == .audio }
+    }
+
+    // MARK: - Non-Speech Filtering
+
+    private static let nonSpeechKeywords: Set<String> = [
+        "BLANKAUDIO", "BLANK", "SILENCE", "MUSIC", "NOISE", "INAUDIBLE", "APPLAUSE",
+        "LAUGHTER", "LAUGHS", "SOUND", "NOSPEECH", "BACKGROUNDNOISE", "STATIC", "BEEP", "SILENT"
+    ]
+
+    /// True for whole non-speech annotations such as `[BLANK_AUDIO]`, `(silence)`, `*music*` or `♪`.
+    public static func isNonSpeechMarker(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return true }
+        let musicSymbols = "♪♫♬♩".unicodeScalars
+        if t.unicodeScalars.contains(where: { musicSymbols.contains($0) }),
+           t.unicodeScalars.allSatisfy({ musicSymbols.contains($0) || CharacterSet.whitespaces.contains($0) }) {
+            return true
+        }
+        let pairs: [(Character, Character)] = [("[", "]"), ("(", ")"), ("*", "*"), ("<", ">")]
+        for (open, close) in pairs where t.first == open && t.last == close && t.count >= 2 {
+            return true
+        }
+        let letters = t.uppercased().filter { $0.isLetter }
+        return nonSpeechKeywords.contains(letters) && t.contains("_")
+    }
+
+    /// Removes non-speech markers from timed words, including markers whisper.cpp splits across
+    /// several tokens (`[`, `BL`, `ANK`, `_`, `AUD`, `IO`, `]`).
+    public static func speechWords(_ words: [TranscriptWord]) -> [TranscriptWord] {
+        var result: [TranscriptWord] = []
+        var depth = 0
+        for word in words {
+            let text = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let opens = text.filter { $0 == "[" || $0 == "(" }.count
+            let closes = text.filter { $0 == "]" || $0 == ")" }.count
+            if depth > 0 || opens > closes {
+                depth = max(0, depth + opens - closes)
+                continue
+            }
+            if isNonSpeechMarker(text) { continue }
+            result.append(word)
+        }
+        return result
+    }
+
+    /// Strips bracketed / parenthesised annotations from a segment's text and reports whether speech remains.
+    static func segmentHasSpeech(_ text: String) -> Bool {
+        var stripped = ""
+        var depth = 0
+        for ch in text {
+            if ch == "[" || ch == "(" { depth += 1; continue }
+            if ch == "]" || ch == ")" { depth = max(0, depth - 1); continue }
+            if depth == 0 { stripped.append(ch) }
+        }
+        let remaining = stripped.split { $0.isWhitespace }.map(String.init).filter { !isNonSpeechMarker($0) }
+        return !remaining.isEmpty
     }
 
     // MARK: - Parsing & Utility Helpers
@@ -2446,7 +2647,14 @@ public final class CatchEditEngine: @unchecked Sendable {
         return nil
     }
 
+    /// Parses timed words from any supported transcript JSON, dropping silence / non-speech markers.
     public static func parseWhisperWords(from data: Data) -> [TranscriptWord]? {
+        guard let raw = parseWhisperWordsIncludingMarkers(from: data) else { return nil }
+        let speech = speechWords(raw)
+        return speech.isEmpty ? nil : speech
+    }
+
+    static func parseWhisperWordsIncludingMarkers(from data: Data) -> [TranscriptWord]? {
         guard let json = try? JSONSerialization.jsonObject(with: data) else { return nil }
         if let arr = json as? [[String: Any]] {
             // Supports both word-level arrays and Catch `.catch-captions.json` cue arrays
@@ -2455,7 +2663,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                 guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty,
                       let start = numericDouble(item["start"]),
-                      let end = numericDouble(item["end"]) else { continue }
+                      let end = endTime(item) else { continue }
                 if text.contains(" ") {
                     words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
                 } else {
@@ -2470,7 +2678,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                     guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty,
                           let start = numericDouble(item["start"]),
-                          let end = numericDouble(item["end"]) else { return nil }
+                          let end = endTime(item) else { return nil }
                     return TranscriptWord(text: text, start: start, end: max(start + 0.01, end))
                 }
                 if !parsed.isEmpty { return parsed }
@@ -2484,13 +2692,13 @@ public final class CatchEditEngine: @unchecked Sendable {
                             guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                                   !text.isEmpty,
                                   let start = numericDouble(item["start"]),
-                                  let end = numericDouble(item["end"]) else { continue }
+                                  let end = endTime(item) else { continue }
                             words.append(TranscriptWord(text: text, start: start, end: max(start + 0.01, end)))
                         }
                     } else if let text = (seg["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                               !text.isEmpty,
                               let start = numericDouble(seg["start"]),
-                              let end = numericDouble(seg["end"]) {
+                              let end = endTime(seg) {
                         words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
                     }
                 }
@@ -2500,6 +2708,9 @@ public final class CatchEditEngine: @unchecked Sendable {
             if let segments = obj["transcription"] as? [[String: Any]] {
                 var words: [TranscriptWord] = []
                 for seg in segments {
+                    if let segText = seg["text"] as? String, !segmentHasSpeech(segText) {
+                        continue
+                    }
                     if let tokens = seg["tokens"] as? [[String: Any]], !tokens.isEmpty {
                         for tok in tokens {
                             guard let raw = tok["text"] as? String else { continue }
@@ -2527,13 +2738,22 @@ public final class CatchEditEngine: @unchecked Sendable {
                     guard let text = (cue["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty,
                           let start = numericDouble(cue["start"]),
-                          let end = numericDouble(cue["end"]) else { continue }
+                          let end = endTime(cue) else { continue }
                     words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
                 }
                 if !words.isEmpty { return words }
             }
         }
         return nil
+    }
+
+    /// End time of a timed word/segment: `end`, or `start + duration` (Adobe Premiere Pro's
+    /// transcript JSON times every word and segment with `start` + `duration` and has no `end`).
+    private static func endTime(_ item: [String: Any]) -> Double? {
+        if let end = numericDouble(item["end"]) { return end }
+        guard let start = numericDouble(item["start"]),
+              let duration = numericDouble(item["duration"]), duration.isFinite, duration >= 0 else { return nil }
+        return start + duration
     }
 
     private static func numericDouble(_ value: Any?) -> Double? {
@@ -2649,7 +2869,7 @@ public final class CatchEditEngine: @unchecked Sendable {
         return String(latest.dropLast(4))
     }
 
-    private func probePrimaryVideo(at url: URL) -> (width: Int?, height: Int?, duration: Double?) {
+    private func probePrimaryVideo(at url: URL) -> (width: Int?, height: Int?, duration: Double?, fps: Double?) {
         let asset = AVURLAsset(url: url)
         let durSec = CMTimeGetSeconds(asset.duration)
         let duration: Double? = (durSec.isFinite && durSec > 0) ? durSec : nil
@@ -2657,9 +2877,17 @@ public final class CatchEditEngine: @unchecked Sendable {
             let rect = CGRect(origin: .zero, size: track.naturalSize).applying(track.preferredTransform)
             let w = Int(abs(rect.width).rounded())
             let h = Int(abs(rect.height).rounded())
-            return (w > 0 ? w : nil, h > 0 ? h : nil, duration)
+            var fps: Double?
+            let nominal = Double(track.nominalFrameRate)
+            if nominal.isFinite && nominal > 0 {
+                fps = nominal
+            } else {
+                let minDur = CMTimeGetSeconds(track.minFrameDuration)
+                if minDur.isFinite && minDur > 0 { fps = 1.0 / minDur }
+            }
+            return (w > 0 ? w : nil, h > 0 ? h : nil, duration, fps)
         }
-        return (nil, nil, duration)
+        return (nil, nil, duration, nil)
     }
 
     private static func relativePath(from baseDir: URL, to targetURL: URL) -> String {

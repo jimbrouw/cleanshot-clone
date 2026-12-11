@@ -56,6 +56,8 @@ public final class PodcastClipsSheetModel: ObservableObject {
     @Published public var newKitMusicGainDB: Double = -18.0
 
     private var timeObserver: Any?
+    private var playbackEndObservers: [NSObjectProtocol] = []
+    private var timeControlObservation: NSKeyValueObservation?
 
     public init(
         primaryVideoURL: URL,
@@ -103,6 +105,33 @@ public final class PodcastClipsSheetModel: ObservableObject {
             }
         }
 
+        // The periodic observer stops firing once the item reaches EOF, so playback state is also
+        // synchronised from end-of-item / failure notifications and from timeControlStatus itself.
+        let center = NotificationCenter.default
+        for name in [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification] {
+            let observer = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let item = note.object as? AVPlayerItem
+                MainActor.assumeIsolated {
+                    guard let self, let item, item === self.auditionPlayer.currentItem else { return }
+                    self.handleAuditionPlaybackFinished()
+                }
+            }
+            playbackEndObservers.append(observer)
+        }
+        timeControlObservation = auditionPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let playing = player.timeControlStatus == .playing
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if !playing && player.rate == 0 && self.isAuditionPlaying && player.timeControlStatus == .paused {
+                        self.isAuditionPlaying = false
+                    } else if playing && !self.isAuditionPlaying {
+                        self.isAuditionPlaying = true
+                    }
+                }
+            }
+        }
+
         reloadBrandKits(preferredSlug: initialBrandKitSlug)
         loadExistingSidecarState()
     }
@@ -111,7 +140,30 @@ public final class PodcastClipsSheetModel: ObservableObject {
         if let timeObserver {
             auditionPlayer.removeTimeObserver(timeObserver)
         }
+        for observer in playbackEndObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        timeControlObservation?.invalidate()
         auditionPlayer.pause()
+    }
+
+    /// Resets both audition controls to Play when the item ends, fails, or is replaced.
+    func handleAuditionPlaybackFinished() {
+        auditionPlayer.pause()
+        isAuditionPlaying = false
+        let now = auditionPlayer.currentTime().seconds
+        if let stopAt = activeAuditionEnd {
+            auditionPlayhead = now.isFinite ? min(max(0, now), stopAt) : stopAt
+        } else if now.isFinite {
+            auditionPlayhead = max(0, now)
+        }
+    }
+
+    /// Duration of the loaded audition item, when known.
+    var auditionPlayableDuration: Double? {
+        guard let item = auditionPlayer.currentItem else { return nil }
+        let seconds = item.duration.seconds
+        return (seconds.isFinite && seconds > 0) ? seconds : nil
     }
 
     public var projectDir: URL {
@@ -132,16 +184,28 @@ public final class PodcastClipsSheetModel: ObservableObject {
 
     // MARK: - Audition & Boundary Seam Helpers
 
-    public static func boundaryAuditionRange(for clip: ClipCandidate, leadInSeconds: Double = 2.0, checkOutBoundary: Bool = false) -> (start: Double, end: Double) {
+    public static func boundaryAuditionRange(
+        for clip: ClipCandidate,
+        leadInSeconds: Double = 2.0,
+        checkOutBoundary: Bool = false,
+        playableDuration: Double? = nil
+    ) -> (start: Double, end: Double) {
+        var range: (start: Double, end: Double)
         if checkOutBoundary {
             let start = max(clip.snappedStart, clip.snappedEnd - leadInSeconds)
             let end = clip.snappedEnd + 0.35
-            return (start, max(start + 0.5, end))
+            range = (start, max(start + 0.5, end))
         } else {
             let start = max(0, clip.snappedStart - leadInSeconds)
             let end = min(clip.snappedEnd, clip.snappedStart + 2.5)
-            return (start, max(start + 0.5, end))
+            range = (start, max(start + 0.5, end))
         }
+        // Never ask playback to stop beyond the end of the media: the stop point would be unreachable.
+        if let limit = playableDuration, limit.isFinite, limit > 0 {
+            range.end = min(range.end, limit)
+            range.start = min(range.start, max(0, range.end - 0.05))
+        }
+        return range
     }
 
     public static func midpointTimestamp(for clip: ClipCandidate) -> Double {
@@ -171,7 +235,12 @@ public final class PodcastClipsSheetModel: ObservableObject {
     public func playBoundarySeam(for clip: ClipCandidate, checkOutBoundary: Bool = false) {
         ensurePlayerItemLoaded()
         selectedClipID = clip.id
-        let range = Self.boundaryAuditionRange(for: clip, leadInSeconds: 2.0, checkOutBoundary: checkOutBoundary)
+        let range = Self.boundaryAuditionRange(
+            for: clip,
+            leadInSeconds: 2.0,
+            checkOutBoundary: checkOutBoundary,
+            playableDuration: auditionPlayableDuration
+        )
         activeAuditionEnd = range.end
         let target = CMTime(seconds: range.start, preferredTimescale: 600)
         auditionPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)

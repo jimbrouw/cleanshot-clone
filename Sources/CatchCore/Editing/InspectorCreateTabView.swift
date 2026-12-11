@@ -541,7 +541,7 @@ struct InspectorCreateTabView: View {
                     Divider()
                     let clis = controller.availableAgentCLIs
                     if clis.isEmpty {
-                        Text("No local claude / codex CLI detected")
+                        Text("No local claude / codex / gemini CLI detected")
                     } else {
                         ForEach(clis, id: \.toolID) { cli in
                             Button {

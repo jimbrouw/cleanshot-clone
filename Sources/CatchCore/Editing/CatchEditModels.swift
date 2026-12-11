@@ -507,6 +507,9 @@ public struct CatchEditProjectState: Codable, Equatable, Sendable {
     public var versions: [TakeEditedVersionRecord]
     public var brandKitID: String?
     public var brandOverlay: CatchBrandOverlayConfig?
+    /// Where `fps` came from: `"override"` (explicitly requested), `"source"` (handoff or stream probe)
+    /// or `"default"` / `nil` (legacy 30 fps fallback). Only non-override rates are repaired from source metadata.
+    public var fpsSource: String? = nil
     public var createdAt: Date
     public var updatedAt: Date
 
