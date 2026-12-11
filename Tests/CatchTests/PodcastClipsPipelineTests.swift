@@ -1280,3 +1280,32 @@ extension PodcastClipsPipelineTests {
         model.auditionPlayer.pause()
     }
 }
+
+// MARK: - Premiere Pro transcript JSON (start + duration, no end)
+
+extension PodcastClipsPipelineTests {
+    func testPremiereProTranscriptJSONWithStartAndDurationParses() throws {
+        let json: [String: Any] = [
+            "language": "en-us",
+            "speakers": [["id": "s1", "name": "Unknown"]],
+            "segments": [[
+                "start": 0, "duration": 1.2, "language": "en-us", "speaker": "s1",
+                "words": [
+                    ["text": "Welcome", "start": 0, "duration": 0.365, "type": "word", "confidence": 1, "eos": false, "tags": []],
+                    ["text": "to", "start": 0.365, "duration": 0.12, "type": "word", "confidence": 1, "eos": false, "tags": []],
+                    ["text": "the", "start": 0.485, "duration": 0.08, "type": "word", "confidence": 1, "eos": false, "tags": []],
+                    ["text": "show", "start": 0.565, "duration": 0.4, "type": "word", "confidence": 1, "eos": true, "tags": []]
+                ]
+            ]]
+        ]
+        let root = try QAAuditFixtures.makeTempDir("premiere-json")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("Premiere Transcript.json")
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        let doc = try ExternalMediaImporter.parseTranscriptFile(at: url, durationSeconds: 10, sourceAudioPath: "/tmp/ep.mp4")
+        XCTAssertEqual(doc.words.map(\.text), ["Welcome", "to", "the", "show"])
+        XCTAssertEqual(doc.words[0].end, 0.365, accuracy: 1e-6)
+        XCTAssertEqual(doc.words[3].start, 0.565, accuracy: 1e-6)
+        XCTAssertEqual(doc.words[3].end, 0.965, accuracy: 1e-6)
+    }
+}

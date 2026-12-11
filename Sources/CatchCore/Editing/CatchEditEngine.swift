@@ -2663,7 +2663,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                 guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !text.isEmpty,
                       let start = numericDouble(item["start"]),
-                      let end = numericDouble(item["end"]) else { continue }
+                      let end = endTime(item) else { continue }
                 if text.contains(" ") {
                     words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
                 } else {
@@ -2678,7 +2678,7 @@ public final class CatchEditEngine: @unchecked Sendable {
                     guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty,
                           let start = numericDouble(item["start"]),
-                          let end = numericDouble(item["end"]) else { return nil }
+                          let end = endTime(item) else { return nil }
                     return TranscriptWord(text: text, start: start, end: max(start + 0.01, end))
                 }
                 if !parsed.isEmpty { return parsed }
@@ -2692,13 +2692,13 @@ public final class CatchEditEngine: @unchecked Sendable {
                             guard let text = (item["text"] as? String ?? item["word"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                                   !text.isEmpty,
                                   let start = numericDouble(item["start"]),
-                                  let end = numericDouble(item["end"]) else { continue }
+                                  let end = endTime(item) else { continue }
                             words.append(TranscriptWord(text: text, start: start, end: max(start + 0.01, end)))
                         }
                     } else if let text = (seg["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                               !text.isEmpty,
                               let start = numericDouble(seg["start"]),
-                              let end = numericDouble(seg["end"]) {
+                              let end = endTime(seg) {
                         words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
                     }
                 }
@@ -2738,13 +2738,22 @@ public final class CatchEditEngine: @unchecked Sendable {
                     guard let text = (cue["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !text.isEmpty,
                           let start = numericDouble(cue["start"]),
-                          let end = numericDouble(cue["end"]) else { continue }
+                          let end = endTime(cue) else { continue }
                     words.append(contentsOf: expandCuesToWords([CaptionCue(start: start, end: max(start + 0.05, end), text: text)]))
                 }
                 if !words.isEmpty { return words }
             }
         }
         return nil
+    }
+
+    /// End time of a timed word/segment: `end`, or `start + duration` (Adobe Premiere Pro's
+    /// transcript JSON times every word and segment with `start` + `duration` and has no `end`).
+    private static func endTime(_ item: [String: Any]) -> Double? {
+        if let end = numericDouble(item["end"]) { return end }
+        guard let start = numericDouble(item["start"]),
+              let duration = numericDouble(item["duration"]), duration.isFinite, duration >= 0 else { return nil }
+        return start + duration
     }
 
     private static func numericDouble(_ value: Any?) -> Double? {
