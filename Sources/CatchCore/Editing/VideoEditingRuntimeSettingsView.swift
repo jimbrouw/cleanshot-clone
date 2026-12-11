@@ -71,6 +71,7 @@ struct VideoEditingRuntimeSettingsView: View {
                     overrideRow("Video QA Dir", tool: .videoQA)
                     overrideRow("Claude CLI", tool: .claude)
                     overrideRow("Codex CLI", tool: .codex)
+                    overrideRow("Gemini CLI", tool: .gemini)
                 }
                 .padding(.top, 4)
             }

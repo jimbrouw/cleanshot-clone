@@ -446,16 +446,13 @@ public extension HyperFramesEditController {
                 }
             }
 
-            // Resolve executable command: explicit override -> detected local `claude` or `codex` CLI
+            // Resolve executable command: explicit override -> detected local `claude`, `codex` or `gemini` CLI
             let resolvedCommand: (executable: String, arguments: [String], label: String)?
             if let override = localAgentCommandOverride, let exec = override.first {
                 resolvedCommand = (exec, Array(override.dropFirst()), URL(fileURLWithPath: exec).lastPathComponent)
-            } else if let agentCLI = self.resolvedAgentCLI, let path = agentCLI.path {
-                if agentCLI.toolID == .claude {
-                    resolvedCommand = (path, ["-p", prompt, "--output-format", "text"], "Claude Code CLI")
-                } else {
-                    resolvedCommand = (path, ["exec", prompt], "Codex CLI")
-                }
+            } else if let agentCLI = self.resolvedAgentCLI, let path = agentCLI.path,
+                      let args = agentCLI.toolID.agentInvocationArguments(prompt: prompt) {
+                resolvedCommand = (path, args, agentCLI.toolID == .claude ? "Claude Code CLI" : agentCLI.toolID.displayName)
             } else {
                 resolvedCommand = nil
             }
@@ -463,9 +460,9 @@ public extension HyperFramesEditController {
             guard let cmd = resolvedCommand else {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(prompt, forType: .string)
-                appendLog("No local Claude Code or Codex CLI detected. Structured skill prompt copied to clipboard.")
+                appendLog("No local Claude Code, Codex or Gemini CLI detected. Structured skill prompt copied to clipboard.")
                 refreshStudioWorkspaceState()
-                jobState = .completed("No local agent CLI found — structured \(lane.title) prompt copied to clipboard. Install `claude` or `codex` (or configure in Settings) for 1-click execution.")
+                jobState = .completed("No local agent CLI found — structured \(lane.title) prompt copied to clipboard. Install `claude`, `codex` or `gemini` (or configure in Settings) for 1-click execution.")
                 return
             }
 

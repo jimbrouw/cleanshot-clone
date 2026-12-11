@@ -284,7 +284,7 @@ public enum SkillLaneCatalog {
         return missing
     }
 
-    /// Builds a structured prompt for local agent CLIs (`claude`, `codex`) or external IDE handoff,
+    /// Builds a structured prompt for local agent CLIs (`claude`, `codex`, `gemini`) or external IDE handoff,
     /// injecting `catch-studio` MCP tools, exact `SKILL.md` paths, Brand Kit, Reference Reel,
     /// crop preference, and open revision notes + frame grabs.
     public static func buildStructuredPrompt(context: SkillEditPromptContext) -> String {

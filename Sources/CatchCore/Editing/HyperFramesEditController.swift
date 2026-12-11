@@ -948,7 +948,7 @@ public final class HyperFramesEditController: ObservableObject {
             // Refresh versions in case an external MCP client already imported one
             reloadVersions()
             jobState = .completed(copyPromptToPasteboard
-                ? "Project ready & MCP prompt copied. Paste into Claude Code / Codex to edit."
+                ? "Project ready & MCP prompt copied. Paste into Claude Code, Codex or Gemini CLI to edit."
                 : "Project ready for agent editing at \(projectDir.lastPathComponent).")
         } catch is CancellationError {
             if jobToken == token {

@@ -674,3 +674,71 @@ extension VideoStudioUXv2Tests {
         XCTAssertTrue(unavailable.contains("no validated Python 3 runtime"))
     }
 }
+
+// MARK: - Gemini CLI as a Skill Edit agent
+
+extension VideoStudioUXv2Tests {
+    @MainActor
+    func testGeminiCLIIsDetectedSelectableAndRunsSkillEditHeadlessly() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("CatchGeminiRunner-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let fakeGemini = tmp.appendingPathComponent("gemini")
+        let argsLog = tmp.appendingPathComponent("gemini-args.txt")
+        let takeURL = tmp.appendingPathComponent("Take.mp4")
+        let renderFixture = tmp.appendingPathComponent("render-fixture.mp4")
+        try await writeSyntheticMP4(to: takeURL, width: 640, height: 360, durationSeconds: 2.0)
+        try await writeSyntheticMP4(to: renderFixture, width: 640, height: 360, durationSeconds: 2.0)
+        try """
+        #!/bin/sh
+        if [ "$1" = "--version" ]; then
+          echo "0.20.0"
+          exit 0
+        fi
+        for a in "$@"; do printf '%s\\n' "$a" >> "\(argsLog.path)"; done
+        mkdir -p "$CATCH_PROJECT_DIR/renders"
+        cp "\(renderFixture.path)" "$CATCH_PROJECT_DIR/renders/v1.mp4"
+        echo "gemini: rendered v1.mp4"
+        """.write(to: fakeGemini, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeGemini.path)
+
+        var overrides = VideoEditingRuntimeOverrides()
+        overrides[.gemini] = fakeGemini.path
+        XCTAssertEqual(overrides.geminiPath, fakeGemini.path)
+        // Settings persistence round-trip (older saved overrides without geminiPath still decode).
+        let decoded = try JSONDecoder().decode(VideoEditingRuntimeOverrides.self, from: JSONEncoder().encode(overrides))
+        XCTAssertEqual(decoded[.gemini], fakeGemini.path)
+        XCTAssertNil(try JSONDecoder().decode(VideoEditingRuntimeOverrides.self, from: Data(#"{"codexPath":"/x"}"#.utf8))[.gemini])
+
+        let frozen = overrides
+        let runtime = LocalMacVideoEditingRuntime(overridesProvider: { frozen })
+        let resolved = runtime.resolve(.gemini)
+        XCTAssertTrue(resolved.isAvailable)
+        XCTAssertEqual(resolved.source, .settingsOverride)
+        XCTAssertTrue(runtime.availableAgentCLIs().contains { $0.toolID == .gemini })
+        XCTAssertEqual(runtime.preferredAgentCLI(preferred: .gemini)?.toolID, .gemini)
+        let check = try XCTUnwrap(runtime.diagnose().checks.first { $0.id == .gemini })
+        XCTAssertTrue(check.isAvailable)
+        XCTAssertEqual(check.displayName, "Gemini CLI")
+
+        let controller = HyperFramesEditController(
+            bundle: RecordedTakeBundle(primaryVideoURL: takeURL),
+            runtime: runtime,
+            historyStore: HistoryStore(rootDirectory: tmp.appendingPathComponent("History", isDirectory: true))
+        )
+        controller.selectedSkillLane = .brandedAdEdit
+        controller.preferredAgentCLI = .gemini
+        XCTAssertEqual(controller.resolvedAgentCLI?.toolID, .gemini)
+
+        await controller.runSkillEditAndWait(enableBridgeAndSelect: false)
+        XCTAssertEqual(controller.selectedVersion, .editedVersion("v1"))
+        XCTAssertTrue(controller.jobLogs.contains { $0.contains("gemini: rendered v1.mp4") })
+
+        let args = try String(contentsOf: argsLog, encoding: .utf8).split(separator: "\n").map(String.init)
+        XCTAssertEqual(args.first, "-p", "Gemini must run one prompt headlessly")
+        XCTAssertTrue(args.contains("--approval-mode"))
+        XCTAssertTrue(args.contains("auto_edit"))
+        XCTAssertFalse(args.contains("--yolo"), "shell commands must not be auto-approved")
+    }
+}

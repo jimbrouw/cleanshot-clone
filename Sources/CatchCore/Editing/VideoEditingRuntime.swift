@@ -20,6 +20,7 @@ public enum VideoEditingToolID: String, Codable, CaseIterable, Hashable, Sendabl
     case videoQA = "video_qa"
     case claude
     case codex
+    case gemini
 
     public var displayName: String {
         switch self {
@@ -34,6 +35,7 @@ public enum VideoEditingToolID: String, Codable, CaseIterable, Hashable, Sendabl
         case .videoQA: return "Video QA Engine"
         case .claude: return "Claude Code CLI"
         case .codex: return "Codex CLI"
+        case .gemini: return "Gemini CLI"
         }
     }
 
@@ -248,6 +250,7 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
     public var videoQAPath: String?
     public var claudePath: String?
     public var codexPath: String?
+    public var geminiPath: String?
 
     public init(
         toolkitRootPath: String? = nil,
@@ -260,7 +263,8 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
         whisperPath: String? = nil,
         videoQAPath: String? = nil,
         claudePath: String? = nil,
-        codexPath: String? = nil
+        codexPath: String? = nil,
+        geminiPath: String? = nil
     ) {
         self.toolkitRootPath = toolkitRootPath
         self.nodePath = nodePath
@@ -273,6 +277,7 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
         self.videoQAPath = videoQAPath
         self.claudePath = claudePath
         self.codexPath = codexPath
+        self.geminiPath = geminiPath
     }
 
     public subscript(_ id: VideoEditingToolID) -> String? {
@@ -290,6 +295,7 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
             case .videoQA: raw = videoQAPath
             case .claude: raw = claudePath
             case .codex: raw = codexPath
+            case .gemini: raw = geminiPath
             }
             let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? nil : trimmed
@@ -309,6 +315,7 @@ public struct VideoEditingRuntimeOverrides: Codable, Equatable, Sendable {
             case .videoQA: videoQAPath = cleaned
             case .claude: claudePath = cleaned
             case .codex: codexPath = cleaned
+            case .gemini: geminiPath = cleaned
             }
         }
     }
@@ -329,13 +336,13 @@ public protocol VideoEditingRuntime: Sendable {
 
 public extension VideoEditingRuntime {
     func availableAgentCLIs() -> [ResolvedRuntimeTool] {
-        [VideoEditingToolID.claude, .codex]
+        VideoEditingToolID.agentCLIs
             .map { resolve($0) }
             .filter(\.isAvailable)
     }
 
     func preferredAgentCLI(preferred: VideoEditingToolID? = nil) -> ResolvedRuntimeTool? {
-        if let preferred, (preferred == .claude || preferred == .codex) {
+        if let preferred, VideoEditingToolID.agentCLIs.contains(preferred) {
             let resolved = resolve(preferred)
             if resolved.isAvailable { return resolved }
         }
@@ -636,6 +643,8 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
             return resolveBinaryTool(id: .claude, names: ["claude"], envKeys: ["CLAUDE_BIN", "CLAUDE_PATH"], overrides: overrides)
         case .codex:
             return resolveBinaryTool(id: .codex, names: ["codex"], envKeys: ["CODEX_BIN", "CODEX_PATH"], overrides: overrides)
+        case .gemini:
+            return resolveBinaryTool(id: .gemini, names: ["gemini"], envKeys: ["GEMINI_CLI_BIN", "GEMINI_CLI_PATH"], overrides: overrides)
         }
     }
 
@@ -652,6 +661,7 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
         let videoQA = resolveVideoQA(overrides: overrides, toolkit: toolkit, node: node)
         let claude = resolveBinaryTool(id: .claude, names: ["claude"], envKeys: ["CLAUDE_BIN", "CLAUDE_PATH"], overrides: overrides)
         let codex = resolveBinaryTool(id: .codex, names: ["codex"], envKeys: ["CODEX_BIN", "CODEX_PATH"], overrides: overrides)
+        let gemini = resolveBinaryTool(id: .gemini, names: ["gemini"], envKeys: ["GEMINI_CLI_BIN", "GEMINI_CLI_PATH"], overrides: overrides)
 
         var checks: [RuntimeToolCheck] = []
         checks.append(makeToolkitCheck(toolkit, overrides: overrides))
@@ -665,6 +675,7 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
         checks.append(makeVideoQACheck(videoQA, toolkit: toolkit, node: node, overrides: overrides))
         checks.append(makeAgentCLICheck(claude, id: .claude, overrides: overrides))
         checks.append(makeAgentCLICheck(codex, id: .codex, overrides: overrides))
+        checks.append(makeAgentCLICheck(gemini, id: .gemini, overrides: overrides))
 
         let missing = checks.compactMap(\.remediation)
         let hasMissingRequired = checks.contains { $0.requirement == .required && !$0.isAvailable }
@@ -971,7 +982,7 @@ public final class LocalMacVideoEditingRuntime: VideoEditingRuntime, @unchecked 
                   output.exitCode == 0 else { return nil }
             let firstLine = output.stdout.split(separator: "\n").first.map(String.init) ?? output.stdout
             return RuntimeVersionParser.parseSemVer(from: firstLine)?.string ?? firstLine
-        case .claude, .codex:
+        case .claude, .codex, .gemini:
             guard let output = prober.run(executable: path, arguments: ["--version"], workingDirectory: nil, environment: environment),
                   output.exitCode == 0 else { return nil }
             let firstLine = output.combinedOutput.split(separator: "\n").first.map(String.init) ?? output.combinedOutput
@@ -1584,6 +1595,31 @@ public final class BundledAppVideoEditingRuntime: VideoEditingRuntime, @unchecke
             for (url, source) in candidates where fm.isExecutableFile(atPath: url.path) {
                 return ResolvedRuntimeTool(toolID: tool, path: url.path, source: source, isAvailable: true)
             }
+            return nil
+        }
+    }
+}
+
+
+// MARK: - Agent CLIs (Skill Edit runners)
+
+public extension VideoEditingToolID {
+    /// Local AI agent CLIs that can run a Skill Edit. Each signs in with the user's own
+    /// subscription (Claude, ChatGPT, Google account), so no API key is needed.
+    static let agentCLIs: [VideoEditingToolID] = [.claude, .codex, .gemini]
+
+    /// Non-interactive (headless) arguments that run `prompt` once and exit, or nil for non-agent tools.
+    func agentInvocationArguments(prompt: String) -> [String]? {
+        switch self {
+        case .claude:
+            return ["-p", prompt, "--output-format", "text"]
+        case .codex:
+            return ["exec", prompt]
+        case .gemini:
+            // `-p` runs one prompt headlessly; auto_edit lets it write files in the project
+            // without approving shell commands (same trust level as the Claude invocation).
+            return ["-p", prompt, "--approval-mode", "auto_edit"]
+        default:
             return nil
         }
     }
